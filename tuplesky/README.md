@@ -240,6 +240,7 @@ Useful options:
 | `--wan` | none | `regions`, or one-way milliseconds between every two nodes |
 | `--wan-clients` | first | under `--wan`, the clients beside the first node, or `local` beside each node |
 | `--activate` | unset | replicated features to activate once every voter is submittable, comma-separated in order (`early-proposal,release-at-execution`, task-d99), through `coordctl` from `--bin-dir` on each node's admin socket; a voter without one is left as it is, and the test fails if they are not held within a minute. Each voter's status after the activation and at the end comes with its log (`features-start.txt`, `features-end.txt`) |
+| `--featureless-genesis` | off | provision the control, a genesis naming no replicated feature (`COORD_HARNESS_FEATURELESS_GENESIS`, task-d121 C5c), where alpha's names `release-at-execution` and `decided-nothing`; the test fails at setup if the harness provisions one that names any. With or without it, every voter must start with exactly the features its genesis names, once every voter is submittable and before `--activate`, or the test fails at setup; each voter's status then comes with its log (`features-genesis.txt`; a voter without an admin socket, a build before task-d99, says so and is not checked) |
 | `--voter-workers` | unset | tokio worker threads per voter (`TOKIO_WORKER_THREADS`); unset is tokio's one per host core, which voters sharing a host each take |
 | `--voter-env` | none | `NAME=VALUE`, an environment variable every voter starts with; repeat for more |
 

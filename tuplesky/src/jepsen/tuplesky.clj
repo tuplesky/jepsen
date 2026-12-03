@@ -559,6 +559,9 @@
                      :features (vec (remove str/blank? (str/split features #",")))})))
     :validate [#(seq (:features %)) "Must be SECS:FEATURES, such as 60:answer-on-release"]]
 
+   [nil "--featureless-genesis" "Provision the control: a genesis that names no replicated feature (COORD_HARNESS_FEATURELESS_GENESIS, task-d121 C5c), where alpha's names release-at-execution and decided-nothing. The test fails at setup if the harness provisions a genesis that names any. Either way, every voter must start with exactly the features its genesis names, before --activate; each voter's status then is kept in features-genesis.txt."
+    :default false]
+
    [nil "--voter-workers N" "Tokio worker threads per voter (TOKIO_WORKER_THREADS); unset for tokio's default of one per host core. Voters that share a host share its cores."
     :default nil
     :parse-fn parse-long

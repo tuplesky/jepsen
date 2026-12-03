@@ -13,7 +13,8 @@
   These are fixture credentials from the harness's test authority. See
   docs/operations/multi-host-test.md in the TupleSky repository for what the
   harness does and does not promise."
-  (:require [clojure.java.io :as io]
+  (:require [cheshire.core :as json]
+            [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -70,7 +71,8 @@
   (str (bundle n) "/admin.sock"))
 
 (defn features-file
-  "Where a voter's `coordctl feature status` is kept, at :start (after the
+  "Where a voter's `coordctl feature status` is kept, at :genesis (once
+  every voter is submittable, before any activation), :start (after the
   activation), :late (after the activation under load, --activate-after)
   or :end (before its logs are taken)."
   [n at]
@@ -171,6 +173,85 @@
   [test]
   (boolean (or (seq (:activate test)) (seq (:features (:activate-after test))))))
 
+(defn jwt-claims
+  "The claims of a compact JWS (`header.payload.signature`), parsed from
+  its base64url payload, unverified: coordd verifies the genesis it boots
+  from, and this only reads what it names."
+  [token]
+  (let [payload (second (str/split (str/trim token) #"\."))]
+    (when-not payload
+      (throw+ {:type ::not-a-jwt}))
+    (json/parse-string
+      (String. (.decode (java.util.Base64/getUrlDecoder)
+                        ^String (str/replace payload #"=+$" ""))
+               "UTF-8"))))
+
+(defn genesis-features
+  "The provisioned domain's harness record (the run directory's
+  harness.json) and the replicated features its signed genesis names,
+  active at every voter from its first boot (task-d121): [harness set].
+  A genesis that names none, or a build before task-d121 whose genesis
+  has no such field, gives the empty set."
+  [run]
+  (let [harness  (json/parse-string (slurp (io/file run "harness.json")))
+        manifest (get harness "manifest" (str run "/genesis.json"))]
+    [harness (set (get (jwt-claims (slurp manifest)) "features"))]))
+
+(defn check-control!
+  "Throws unless a --featureless-genesis run's domain is the control it
+  claims to be: a genesis naming no feature, from a harness that did not
+  say it named them (`featureless_genesis` false). A harness before
+  task-d121 C5c writes no such field, and its genesis names none."
+  [harness genesis]
+  (when (or (seq genesis) (false? (get harness "featureless_genesis")))
+    (throw+ {:type     ::mislabelled-control
+             :genesis  (vec (sort genesis))
+             :featureless-genesis (get harness "featureless_genesis")})))
+
+(defn names
+  "A feature set as `coordctl feature status` prints it: comma-separated
+  in name order, - for none."
+  [features]
+  (if (seq features) (str/join "," (sort features)) "-"))
+
+(defn check-genesis!
+  "Requires this voter's active features, once every voter is submittable
+  and before any activation, to be exactly the genesis's `features`, and
+  keeps its status in features-genesis.txt; throws otherwise, before the
+  nemesis and the workload, so a run of a domain that did not start with
+  them is not measured. Asks for up to 15 s, for an admin socket not yet
+  answering. A node without an admin socket (a build before task-d99)
+  can't say, and says so in the file instead."
+  [test node features]
+  (let [n       (voter test node)
+        socket? (= "yes" (c/exec :bash :-c (str "test -S " (admin-socket n)
+                                                 " && echo yes || echo no")))]
+    (if-not socket?
+      (do (info "Voter" n "has no admin socket; its genesis features not checked")
+          (save-status! n :genesis))
+      (let [deadline (+ (System/currentTimeMillis) 15000)]
+        (loop []
+          (let [[code text] (coordctl! n "status")
+                active      (active-set text)]
+            (cond
+              (and (zero? code) (= features active))
+              (do (info "Voter" n "starts with" (names features)
+                        "active, as its genesis names")
+                  (save-status! n :genesis))
+
+              (< deadline (System/currentTimeMillis))
+              (do (meh (save-status! n :genesis))
+                  (throw+ {:type     ::start-features-mismatch
+                           :node     node
+                           :expected (names features)
+                           :actual   (names active)
+                           :exit     code
+                           :status   text}))
+
+              :else
+              (do (Thread/sleep 1000)
+                  (recur)))))))))
+
 (declare running-nodes)
 
 (def late-retry-secs
@@ -249,15 +330,27 @@
 
 (defn provision!
   "Provisions the domain into the test's run directory on the control node
-  and packs each voter's bundle for upload."
+  and packs each voter's bundle for upload. Returns the replicated
+  features its genesis names (genesis-features). With
+  :featureless-genesis, provisions the control, whose genesis names none
+  (COORD_HARNESS_FEATURELESS_GENESIS, task-d121 C5c), and throws unless it
+  is one (check-control!)."
   [test]
-  (let [run (:run-dir test)]
-    (info "Provisioning a TupleSky domain in" run "for" (hosts-spec test))
-    (sh! (str (:bin-dir test) "/coord-harness") "provision"
-         "--dir" run "--hosts" (hosts-spec test))
-    (doseq [i (range 1 (inc (count (:nodes test))))]
-      (sh! "tar" "czf" (str run "/n" i ".tgz") "-C" run (str "n" i)))
-    run))
+  (let [run   (:run-dir test)
+        extra (when (:featureless-genesis test)
+                [:env (assoc (into {} (System/getenv))
+                             "COORD_HARNESS_FEATURELESS_GENESIS" "true")])]
+    (info "Provisioning a TupleSky domain in" run "for" (hosts-spec test)
+          (if extra "with a featureless genesis" ""))
+    (apply sh! (str (:bin-dir test) "/coord-harness") "provision"
+           "--dir" run "--hosts" (hosts-spec test) extra)
+    (let [[harness genesis] (genesis-features run)]
+      (when (:featureless-genesis test)
+        (check-control! harness genesis))
+      (info "The genesis names" (names genesis) "active from the first boot")
+      (doseq [i (range 1 (inc (count (:nodes test))))]
+        (sh! "tar" "czf" (str run "/n" i ".tgz") "-C" run (str "n" i)))
+      genesis)))
 
 (defn await-log!
   "Waits until the last line of `n`'s log matching `pattern` also matches
@@ -340,6 +433,10 @@
   [test node]
   (c/su (cu/stop-daemon! "coordd" (pidfile (voter test node)))))
 
+(declare saves-end?)
+
+; `provisioned` holds, once the domain is provisioned, the replicated
+; features its genesis names (provision!).
 (defrecord DB [provisioned]
   db/DB
   (setup! [this test node]
@@ -353,10 +450,9 @@
         (c/exec :mkdir :-p dir)
         (c/upload [(str (:bin-dir test) "/coordd")] binary)
         (c/exec :chmod :+x binary)
-        ; coordctl beside it, where the test activates features and the
-        ; build has one.
-        (when (and (activates? test)
-                   (.exists (io/file (str (:bin-dir test) "/coordctl"))))
+        ; coordctl beside it, where the build has one, for the genesis
+        ; check and any activation.
+        (when (.exists (io/file (str (:bin-dir test) "/coordctl")))
           (c/upload [(str (:bin-dir test) "/coordctl")] coordctl)
           (c/exec :chmod :+x coordctl))
         (c/upload [(str (:run-dir test) "/n" n ".tgz")] (str dir "/bundle.tgz"))
@@ -378,6 +474,10 @@
       (await-log! n "^voters submittable=" (re-pattern (str "=" peers " of"))
                   120000 "collector links up")
       (jepsen/synchronize test)
+      ; Every voter starts with exactly the features its genesis names
+      ; (task-d121), before anything activates more.
+      (check-genesis! test node @provisioned)
+      (jepsen/synchronize test 60)
       ; The replicated features the test asks for (task-d99), active and
       ; held at every voter before the nemesis and the workload.
       (when (seq (:activate test))
@@ -402,11 +502,12 @@
     (let [n (voter test node)]
       (meh (kill! test node))
       (let [store (store-file n)]
-        (cond-> {(logfile n)            "coordd.log"
-                 (:log (sockets test)) "sockets.log"}
+        (cond-> {(logfile n)                  "coordd.log"
+                 (:log (sockets test))       "sockets.log"
+                 (features-file n :genesis) "features-genesis.txt"}
           store                 (assoc store "domain.redb")
           (seq (:activate test)) (assoc (features-file n :start) "features-start.txt")
-          (activates? test) (assoc (features-file n :end) "features-end.txt")
+          (saves-end? this test) (assoc (features-file n :end) "features-end.txt")
           (seq (:features (:activate-after test))) (assoc (features-file n :late) "features-late.txt")))))
 
   ; The leader is the voter that led the highest ballot any log names: a
@@ -432,7 +533,7 @@
   ; it takes the logs, so the last of these is the status at the end, and
   ; shows whether restarts in the run kept them.
   (kill! [this test node]
-    (when (activates? test)
+    (when (saves-end? this test)
       (meh (save-status! (voter test node) :end)))
     (kill! test node))
 
@@ -443,6 +544,13 @@
   db/Pause
   (pause!  [this test node] (c/su (cu/signal! "coordd" "STOP")))
   (resume! [this test node] (c/su (cu/signal! "coordd" "CONT"))))
+
+(defn saves-end?
+  "Whether a voter's status is kept at the end (features-end.txt): when
+  the test activates features, or its genesis names some, so a restart
+  that lost them shows."
+  [db test]
+  (boolean (or (activates? test) (seq @(:provisioned db)))))
 
 (defn db
   "A TupleSky DB."

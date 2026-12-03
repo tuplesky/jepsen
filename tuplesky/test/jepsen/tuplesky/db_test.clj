@@ -41,3 +41,47 @@
                both (str "epoch 3 leader ab12 (not this node: its view is not the domain's)\n"
                          "active early-proposal\nactivating -\n"))))
     (is (not (tdb/status-holds? both "refused: this node does not lead")))))
+
+(defn b64url [s]
+  (.encodeToString (.withoutPadding (java.util.Base64/getUrlEncoder))
+                   (.getBytes ^String s "UTF-8")))
+
+(defn jwt [claims]
+  (str (b64url "{\"typ\":\"genesis+jwt\",\"alg\":\"ES256\"}") "."
+       (b64url claims) "." (b64url "signature")))
+
+(defn run-dir-with
+  "A run directory with a harness.json and the genesis it names."
+  [harness claims]
+  (let [dir (doto (java.io.File/createTempFile "run" "") (.delete) (.mkdirs))
+        manifest (java.io.File. dir "genesis.json")]
+    (spit manifest (jwt claims))
+    (spit (java.io.File. dir "harness.json")
+          (str "{\"manifest\":\"" (.getPath manifest) "\"" harness "}"))
+    (.getPath dir)))
+
+(deftest genesis-features-reads-the-signed-genesis
+  (let [run (run-dir-with ",\"featureless_genesis\":false"
+                          "{\"domain\":\"22\",\"features\":[\"release-at-execution\",\"decided-nothing\"]}")
+        [harness features] (tdb/genesis-features run)]
+    (is (= #{"release-at-execution" "decided-nothing"} features))
+    (is (false? (get harness "featureless_genesis")))
+    (is (= "decided-nothing,release-at-execution" (tdb/names features))))
+  ; A genesis before task-d121 names no features at all.
+  (let [[harness features] (tdb/genesis-features (run-dir-with "" "{\"domain\":\"22\"}"))]
+    (is (= #{} features))
+    (is (= "-" (tdb/names features)))
+    (is (nil? (tdb/check-control! harness features)))))
+
+(deftest the-control-must-be-featureless
+  (is (nil? (tdb/check-control! {"featureless_genesis" true} #{})))
+  (is (thrown? Exception (tdb/check-control! {"featureless_genesis" true} #{"decided-nothing"})))
+  ; A harness that says it named the features, even if this genesis shows
+  ; none.
+  (is (thrown? Exception (tdb/check-control! {"featureless_genesis" false} #{}))))
+
+(deftest a-genesis-check-compares-the-whole-set
+  (let [both #{"release-at-execution" "decided-nothing"}]
+    (is (= both (tdb/active-set "epoch 1 leader - (not this node)\nactive decided-nothing,release-at-execution\n")))
+    (is (not= both (tdb/active-set "active release-at-execution\n")))
+    (is (not= #{} (tdb/active-set "active decided-nothing\n")))))
