@@ -30,7 +30,13 @@
   final reads are done but cut off from every other node for a while,
   then healed with no client traffic at all (#312 finding 3: catch-up
   that waits for traffic to probe). The barrier that follows must see it
-  reach the others."
+  reach the others.
+
+  The wipe cell (--wipe-leader, #313 T9) kills the voter leading the
+  highest ballot partway into the workload and deletes its store, so it
+  is lost for good: whatever only it held is gone. The voters left must
+  elect, commit and serve. A wiped voter never starts again, so the
+  barrier holds the others to the target and lists it as wiped."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [control :as c]
@@ -92,14 +98,17 @@
 
 (defn verdict
   "Each voter's row: its latest fresh position and gap to the target, or
-  that it printed no line since the barrier started."
-  [{:keys [latest target]} nodes running]
-  (into (sorted-map)
-        (for [node nodes]
-          [node (let [e (get latest node)]
-                  {:executed e
-                   :gap      (when (and e target) (- target e))
-                   :running  (contains? running node)})])))
+  that it printed no line since the barrier started; and each of `wiped`
+  (a set, or nil), whose store a wipe deleted, as wiped."
+  ([state nodes running] (verdict state nodes running nil))
+  ([{:keys [latest target]} nodes running wiped]
+   (into (sorted-map)
+         (for [node nodes]
+           [node (let [e (get latest node)]
+                   (cond-> {:executed e
+                            :gap      (when (and e target) (- target e))
+                            :running  (contains? running node)}
+                     (contains? wiped node) (assoc :wiped true)))]))))
 
 (defn render
   "barrier.txt: the result line, then one line per voter."
@@ -108,17 +117,21 @@
     (cons (str "result=" (name result) " bound_s=" bound-s
                " waited_s=" (format "%.1f" (double waited-s))
                " target=" (or target "-") "\n")
-          (for [[node {:keys [executed gap running]}] rows]
+          (for [[node {:keys [executed gap running wiped]}] rows]
             (str "node=" node " executed=" (or executed "-")
                  " gap=" (or gap "-")
                  " fresh=" (if executed "yes" "no")
-                 " running=" (if running "yes" "no") "\n")))))
+                 " running=" (if running "yes" "no")
+                 (when wiped " wiped=yes") "\n")))))
 
 (defn wait!
-  "Waits up to `bound-s` seconds for every voter to reach the target,
-  writes barrier.txt, and returns the result and the rows."
+  "Waits up to `bound-s` seconds for every voter but a wiped one
+  (db/wiped) to reach the target, writes barrier.txt, and returns the
+  result and the rows, a wiped voter's among them."
   [test bound-s]
-  (let [nodes   (vec (:nodes test))
+  (let [wiped   (db/wiped test)
+        all     (vec (:nodes test))
+        nodes   (vec (remove wiped all))
         started (System/nanoTime)
         waited  #(/ (- (System/nanoTime) started) 1e9)
         read!   #(c/on-nodes test nodes sample)
@@ -128,8 +141,8 @@
       (let [state (step state (read!))
             done? (caught-up? state nodes)]
         (if (or done? (>= (waited) bound-s))
-          (let [running (db/running-nodes test nodes)
-                rows    (verdict state nodes running)
+          (let [running (db/running-nodes test all)
+                rows    (verdict state all running wiped)
                 result  (if done? :caught-up :behind)
                 text    (render {:bound-s bound-s :waited-s (waited)
                                  :result result :target (:target state)}
@@ -215,3 +228,37 @@
      :perf    #{{:name  "lag"
                  :fs    #{:lag-kill :lag-start-cut :lag-heal}
                  :color "#E8C8A0"}}}))
+
+(defn wipe-target
+  "The voter the wipe cell takes: the one leading the highest ballot, from
+  the voters' logs (db/primaries); nil when none is named."
+  [test]
+  (first (meh (jdb/primaries (:db test) test))))
+
+(defrecord WipeLeader []
+  n/Reflection
+  (fs [_] #{:wipe-leader})
+
+  n/Nemesis
+  (setup! [this _] this)
+
+  ; Kills the leader, deletes its store and leaves it down for good: the
+  ; DB's start! skips it from here on (db/wipe!).
+  (invoke! [_ test op]
+    (if-let [l (wipe-target test)]
+      (do (swap! (:wiped (:db test)) conj l)
+          (c/on-nodes test [l] db/wipe!)
+          (assoc op :value {:wiped l}))
+      (assoc op :value :no-leader-named)))
+
+  (teardown! [_ _]))
+
+(defn wipe-package
+  "The wipe cell's nemesis, for tuplesky-test; nil when `secs`, how far
+  into the workload the leader is wiped, is zero or unset."
+  [secs]
+  (when (and secs (pos? secs))
+    {:nemesis (WipeLeader.)
+     :perf    #{{:name  "wipe"
+                 :fs    #{:wipe-leader}
+                 :color "#E89090"}}}))

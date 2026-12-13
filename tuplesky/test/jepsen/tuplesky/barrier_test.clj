@@ -71,3 +71,28 @@
   (is (nil? (b/lag-package nil)))
   (is (= #{:lag-kill :lag-start-cut :lag-heal}
          (jepsen.nemesis/fs (:nemesis (b/lag-package 10))))))
+
+(deftest a-wiped-voter-is-listed-but-holds-nothing
+  ; n1 was wiped (--wipe-leader): the barrier waits for n2 and n3 alone,
+  ; and lists n1 as wiped.
+  (let [s (fold {:base {}}
+                {"n2" {:lines 1 :executed 100}
+                 "n3" {:lines 1 :executed 100}})]
+    (is (b/caught-up? s ["n2" "n3"]))
+    (is (not (b/caught-up? s nodes)))
+    (is (= {"n1" {:executed nil :gap nil :running false :wiped true}
+            "n2" {:executed 100 :gap 0 :running true}
+            "n3" {:executed 100 :gap 0 :running true}}
+           (b/verdict s nodes #{"n2" "n3"} #{"n1"})))
+    (is (= (str "result=caught-up bound_s=60 waited_s=2.0 target=100\n"
+                "node=n1 executed=- gap=- fresh=no running=no wiped=yes\n"
+                "node=n2 executed=100 gap=0 fresh=yes running=yes\n"
+                "node=n3 executed=100 gap=0 fresh=yes running=yes\n")
+           (b/render {:bound-s 60 :waited-s 2.0 :result :caught-up :target 100}
+                     (b/verdict s nodes #{"n2" "n3"} #{"n1"}))))))
+
+(deftest wipe-package-only-when-asked
+  (is (nil? (b/wipe-package 0)))
+  (is (nil? (b/wipe-package nil)))
+  (is (= #{:wipe-leader}
+         (jepsen.nemesis/fs (:nemesis (b/wipe-package 60))))))

@@ -344,7 +344,8 @@
                          :extra     [(db/late-activation-package
                                        (:activate-after opts))
                                      (barrier/package (:barrier-seconds opts))
-                                     (barrier/lag-package (:lag-follower opts))]})
+                                     (barrier/lag-package (:lag-follower opts))
+                                     (barrier/wipe-package (:wipe-leader opts))]})
         late          (:activate-after opts)
         wrap          (:wrap-generator workload identity)
         gen           (->> (:generator workload)
@@ -358,6 +359,12 @@
                                           ; reads are done.
                                           (when (pos? (:lag-follower opts 0))
                                             (tn/at 10 {:type :info :f :lag-kill}))
+                                          ; --wipe-leader's wipe: the
+                                          ; leader killed and its store
+                                          ; deleted, for good.
+                                          (when (pos? (:wipe-leader opts 0))
+                                            (tn/at (:wipe-leader opts)
+                                                   {:type :info :f :wipe-leader}))
                                           (gen/phases (tn/hold-peers-generator
                                                         (:hold-peer-links opts))
                                                       (gen/sleep 5)
@@ -486,6 +493,11 @@
     :validate [(complement neg?) "Must not be negative"]]
 
    [nil "--lag-follower SECONDS" "The no-traffic cell (#312 finding 3): kill one follower 10 s into the workload and leave it down; after the final reads, with no client running, start it cut off from every other node for SECONDS, then heal, and let the barrier check it catches up. Meant with --nemesis none, whose final heal restarts no node. 0 for none."
+    :default 0
+    :parse-fn parse-long
+    :validate [(complement neg?) "Must not be negative"]]
+
+   [nil "--wipe-leader SECONDS" "The wipe cell (#313 T9, task-d121's lost holder): SECONDS into the workload, kill the voter leading the highest ballot and delete its store (state and journal), and leave it down for good; no later start brings it back. The voters left must elect and serve, and the barrier holds them, not the wiped voter, to the highest position. Meant with --nemesis none, or faults that never take down a majority of the voters left. 0 for none."
     :default 0
     :parse-fn parse-long
     :validate [(complement neg?) "Must not be negative"]]

@@ -433,11 +433,27 @@
   [test node]
   (c/su (cu/stop-daemon! "coordd" (pidfile (voter test node)))))
 
+(defn wipe!
+  "Kills coordd and deletes the voter's store: its state and journal roots
+  under its bundle (#313 T9's wipe fault). The bundle's configuration and
+  credentials stay. coordd refuses to start on a node without a store, and
+  the DB's start! skips a wiped node, so it stays down for good."
+  [test node]
+  (kill! test node)
+  (let [b (bundle (voter test node))]
+    (c/su (c/exec :rm :-rf (str b "/state") (str b "/journal")))))
+
+(defn wiped
+  "The nodes whose store a wipe deleted in this test, as a set."
+  [test]
+  (set (some-> (:db test) :wiped deref)))
+
 (declare saves-end?)
 
 ; `provisioned` holds, once the domain is provisioned, the replicated
-; features its genesis names (provision!).
-(defrecord DB [provisioned]
+; features its genesis names (provision!); `wiped`, the nodes whose store
+; a wipe deleted (wipe!), which never start again.
+(defrecord DB [provisioned wiped]
   db/DB
   (setup! [this test node]
     ; One provisioning for the whole test, whichever node gets here first.
@@ -527,7 +543,9 @@
 
   db/Process
   (start! [this test node]
-    (start! test node))
+    (if (contains? @wiped node)
+      (info "Not starting" node "- its store was wiped")
+      (start! test node)))
 
   ; The features as they stand before each kill: Jepsen kills the DB before
   ; it takes the logs, so the last of these is the status at the end, and
@@ -555,4 +573,4 @@
 (defn db
   "A TupleSky DB."
   []
-  (DB. (atom nil)))
+  (DB. (atom nil) (atom #{})))

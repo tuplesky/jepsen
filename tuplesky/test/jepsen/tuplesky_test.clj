@@ -221,3 +221,10 @@
     (is (= {:shims 2, :ops 15, :timed_out 4, :late_established 2, :late_unknown 2}
            (t/shim-stats {:run-dir (str dir)})))
     (is (= {:shims 0} (t/shim-stats {:run-dir (str (io/file dir "missing"))})))))
+
+(deftest wipe-leader-option
+  (let [parse #(cli/parse-opts % t/cli-opts)]
+    (is (= 0 (:wipe-leader (:options (parse [])))))
+    (is (= 90 (:wipe-leader (:options (parse ["--wipe-leader" "90"])))))
+    (is (seq (:errors (parse ["--wipe-leader" "-1"]))))))
+
