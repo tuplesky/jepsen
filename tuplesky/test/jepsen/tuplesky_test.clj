@@ -228,3 +228,11 @@
     (is (= 90 (:wipe-leader (:options (parse ["--wipe-leader" "90"])))))
     (is (seq (:errors (parse ["--wipe-leader" "-1"]))))))
 
+
+(deftest fill-disk-option
+  (let [parse #(cli/parse-opts % t/cli-opts)]
+    (is (nil? (:fill-disk (:options (parse [])))))
+    (is (= {:at 60 :hold 30} (:fill-disk (:options (parse ["--fill-disk" "60:30"])))))
+    (is (seq (:errors (parse ["--fill-disk" "60"]))))
+    (is (seq (:errors (parse ["--fill-disk" "0:30"]))))
+    (is (seq (:errors (parse ["--fill-disk" "60:0"]))))))

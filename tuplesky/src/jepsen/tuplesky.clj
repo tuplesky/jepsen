@@ -24,6 +24,7 @@
             [jepsen.tuplesky [barrier :as barrier]
                              [client :as client]
                              [db :as db]
+                             [disk :as disk]
                              [nemesis :as tn]
                              [wan :as wan]]
             [knossos.model :as model]))
@@ -345,7 +346,8 @@
                                        (:activate-after opts))
                                      (barrier/package (:barrier-seconds opts))
                                      (barrier/lag-package (:lag-follower opts))
-                                     (barrier/wipe-package (:wipe-leader opts))]})
+                                     (barrier/wipe-package (:wipe-leader opts))
+                                     (disk/package (:fill-disk opts))]})
         late          (:activate-after opts)
         wrap          (:wrap-generator workload identity)
         gen           (->> (:generator workload)
@@ -365,6 +367,13 @@
                                           (when (pos? (:wipe-leader opts 0))
                                             (tn/at (:wipe-leader opts)
                                                    {:type :info :f :wipe-leader}))
+                                          ; --fill-disk's fill, and its
+                                          ; cleanup and restart HOLD
+                                          ; seconds later.
+                                          (when-let [{:keys [at hold]} (:fill-disk opts)]
+                                            (gen/any
+                                              (tn/at at {:type :info :f :fill-disk})
+                                              (tn/at (+ at hold) {:type :info :f :clear-disk})))
                                           (gen/phases (tn/hold-peers-generator
                                                         (:hold-peer-links opts))
                                                       (gen/sleep 5)
@@ -501,6 +510,10 @@
     :default 0
     :parse-fn parse-long
     :validate [(complement neg?) "Must not be negative"]]
+
+   [nil "--fill-disk SECS:HOLD" "The disk-full cell: SECS into the workload, fill the filesystem under the voter leading the highest ballot until a write fails (ENOSPC); HOLD seconds later delete the fill and restart that voter, as an operator cleaning up would. The barrier then holds it with the others to the highest position. The store must be on a tmpfs of at most 8 GiB (docker/up.sh --tmpfs /opt:rw,exec,size=2g); on any other filesystem the fill is refused. Meant with --nemesis none, and SECS plus HOLD within the time limit."
+    :parse-fn disk/parse-spec
+    :validate [some? "Must be SECS:HOLD, both positive whole seconds"]]
 
    [nil "--barrier-seconds SECONDS" "After the final reads, with the clients stopped, how long every voter has to reach the highest executed position any voter reports (barrier.txt in the store; jepsen.tuplesky.barrier). 0 for no barrier."
     :default 60
