@@ -395,9 +395,12 @@
 
 (defn store-file
   "The voter's store database, the newest generation's `domain.redb` under
-  its bundle, or nil when there is none."
+  its bundle, or nil when there is none. `ls` fails on a voter with no
+  generation, such as one the wipe cell wiped, and `meh` returns what that
+  threw rather than nil, so only a string is read."
   [n]
   (some-> (meh (c/exec :ls :-1 (c/lit (str (bundle n) "/state/gen-*/domain.redb"))))
+          (#(when (string? %) %))
           str/split-lines
           last
           str/trim
