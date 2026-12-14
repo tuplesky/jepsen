@@ -230,10 +230,14 @@
                  :color "#E8C8A0"}}}))
 
 (defn wipe-target
-  "The voter the wipe cell takes: the one leading the highest ballot, from
-  the voters' logs (db/primaries); nil when none is named."
+  "The voter the wipe cell takes: the one leading the highest ballot its
+  log records (db/led-node); nil when no log names one. Never primaries'
+  random fallback, which could wipe a follower and still read as the
+  leader's wipe: with no leader named the cell wipes nothing, and the
+  workflow fails the run for want of a wiped voter."
   [test]
-  (first (meh (jdb/primaries (:db test) test))))
+  (let [l (meh (db/led-node test))]
+    (when (string? l) l)))
 
 (defrecord WipeLeader []
   n/Reflection

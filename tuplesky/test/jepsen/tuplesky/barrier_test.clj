@@ -1,7 +1,8 @@
 (ns jepsen.tuplesky.barrier-test
   (:require [clojure.test :refer [deftest is]]
             [jepsen.nemesis]
-            [jepsen.tuplesky.barrier :as b]))
+            [jepsen.tuplesky.barrier :as b]
+            [jepsen.tuplesky.db :as db]))
 
 (deftest parse-sample-reads-the-count-and-the-position
   (is (= {:lines 30 :executed 2643}
@@ -96,3 +97,16 @@
   (is (nil? (b/wipe-package nil)))
   (is (= #{:wipe-leader}
          (jepsen.nemesis/fs (:nemesis (b/wipe-package 60))))))
+
+(deftest the-wipe-takes-only-a-leader-a-log-names
+  ; No voter's log names a ballot it led: the cell wipes nothing (never
+  ; primaries' random voter), and the run has no wiped voter to show.
+  (with-redefs [db/led-node (constantly nil)]
+    (let [wiped (atom #{})
+          op    (jepsen.nemesis/invoke! (b/->WipeLeader) {:db {:wiped wiped}}
+                                        {:type :info :f :wipe-leader})]
+      (is (nil? (b/wipe-target {})))
+      (is (= :no-leader-named (:value op)))
+      (is (= #{} @wiped))))
+  (with-redefs [db/led-node (constantly "n3")]
+    (is (= "n3" (b/wipe-target {})))))

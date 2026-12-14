@@ -419,6 +419,15 @@
            seq
            (reduce max)))
 
+(defn led-node
+  "The voter leading the highest ballot any voter's log names (led-ballot),
+  or nil when none names one: what primaries and the wipe cell take."
+  [test]
+  (let [led (->> (c/on-nodes test (fn [test node] (led-ballot (voter test node))))
+                 (filter val))]
+    (when (seq led)
+      (key (apply max-key val led)))))
+
 (defn running-nodes
   "The nodes among `nodes` whose coordd runs, by its pidfile: what a
   follower partition (jepsen.tuplesky.nemesis/follower-grudge) may cut
@@ -536,11 +545,7 @@
   ; no ballot led yet, a random voter.
   db/Primary
   (primaries [this test]
-    (let [led (->> (c/on-nodes test (fn [test node] (led-ballot (voter test node))))
-                   (filter val))]
-      (if (seq led)
-        [(key (apply max-key val led))]
-        [(rand-nth (:nodes test))])))
+    [(or (led-node test) (rand-nth (:nodes test)))])
 
   (setup-primary! [this test node])
 
