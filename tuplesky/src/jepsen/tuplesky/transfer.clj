@@ -15,8 +15,9 @@
   :transfer then moves leadership to the voter that recovered last, as an
   operator would (SIGUSR1 asks a voter to campaign), and the clients run a
   short stretch of the workload on keys the run has not used. A voter that
-  caught up well enough to follow may still not be fit to lead. The digests
-  are compared once more after it. `digests-barrier.txt`, `transfer.txt`
+  caught up well enough to follow may still not be fit to lead. No other
+  voter may lead a later ballot before those operations end, or nothing
+  shows who served them. The digests are compared once more after it. `digests-barrier.txt`, `transfer.txt`
   and `digests-transfer.txt` in the store keep what each saw, `key=value`
   lines as barrier.txt's, and `checker` judges them.
 
@@ -169,14 +170,26 @@
   [test]
   (vec (remove (db/wiped test) (:nodes test))))
 
+;; Who leads
+
+(defn led-ballots
+  "The highest ballot each of `nodes` says it led; no entry for one that
+  led none."
+  [test nodes]
+  (into {} (filter (comp number? val))
+        (c/on-nodes test nodes (fn [test node] (db/led-ballot (db/voter test node))))))
+
 (defn compare!
   "Asks every standing voter for its digest until all answer at one
   position, two states show at one position, or `bound-s` has passed;
   writes digests-<at>.txt and returns the result. The first of a run marks
-  the end of what was measured in every log."
+  the end of what was measured in every log. The one after the transfer
+  first reads the ballots led, :led, for judge to see who served the
+  operations just ended."
   [test at bound-s]
   (let [nodes   (standing test)
         _       (when (= :barrier at) (c/on-nodes test nodes mark!))
+        led     (when (= :transfer at) (led-ballots test nodes))
         started (System/nanoTime)
         waited  #(/ (- (System/nanoTime) started) 1e9)]
     (loop [state {}]
@@ -190,8 +203,9 @@
             (if (= :agree result)
               (info "Digests:" (str/trim (first (str/split-lines text))))
               (warn "Digests:\n" text))
-            {:at at :result result :leader (:leader head)
-             :position (:position (get-in state [:latest (first nodes)]))})
+            (cond-> {:at at :result result :leader (:leader head)
+                     :position (:position (get-in state [:latest (first nodes)]))}
+              led (assoc :led led)))
           (do (Thread/sleep poll-ms)
               (recur state)))))))
 
@@ -248,13 +262,6 @@
   "Asks this node's voter to campaign, as an operator does (task-d01)."
   [_ _]
   (c/su (cu/signal! "coordd" "USR1")))
-
-(defn led-ballots
-  "The highest ballot each of `nodes` says it led; no entry for one that
-  led none."
-  [test nodes]
-  (into {} (filter (comp number? val))
-        (c/on-nodes test nodes (fn [test node] (db/led-ballot (db/voter test node))))))
 
 (defn transfer!
   "Moves leadership to the last-recovered voter, and waits until it leads a
@@ -348,13 +355,28 @@
         (gen/log "Digests: comparing every voter's state after the transfer")
         (gen/nemesis {:type :info :f :digests :value :transfer})))))
 
+(defn taken-by
+  "Of `led` (node to the highest ballot it led, read when the operations
+  after the transfer had ended), the voter other than the transfer's target
+  that led the highest ballot above the target's, as {:node n :ballot b};
+  nil when there is none. Then no other voter can have ordered anything
+  since the target took the lead, so what was served after it was served
+  under the target."
+  [{:keys [target after]} led]
+  (when-let [later (seq (filter (fn [[node ballot]] (and (not= node target) (< after ballot))) led))]
+    (let [[node ballot] (apply max-key val later)]
+      {:node node :ballot ballot})))
+
 (defn judge
   "The history's :digests and :transfer results, how the operations after
   the transfer ended, and whether they pass: each check that was asked for
   gave a result, no two states at one position, every voter at one
-  position, leadership moved, and an operation served after it. A run that
-  never got to them passes (the barrier and the workload's own checker
-  judge it); a build without the digest request isn't judged on it."
+  position, leadership moved, and the voter it moved to kept it while the
+  clients ran and served an operation. A run whose lead went on to another
+  voter fails (:lead-not-kept): its operations may all be the other's, and
+  nothing disturbs the cluster by then, so the lead had no reason to go. A
+  run that never got to them passes (the barrier and the workload's own
+  checker judge it); a build without the digest request isn't judged on it."
   [history]
   (let [ops      (fn [f] (filter #(and (= :nemesis (:process %)) (= f (:f %))) history))
         done     (fn [f] (filter map? (map :value (ops f))))
@@ -370,8 +392,11 @@
                       (filter #(and (integer? (:process %)) (not= :invoke (:type %))))
                       (map :type)
                       frequencies)
+        moved?   (= :moved (:result transfer))
+        led      (some :led digests)
+        taken    (when moved? (taken-by transfer led))
         errors   (cond-> []
-                   (or (lost? :digests) (lost? :transfer))
+                   (or (lost? :digests) (lost? :transfer) (and moved? (nil? led)))
                    (conj :check-did-not-run)
                    (some #(= :differ (:result %)) digests)
                    (conj :states-differ)
@@ -379,22 +404,27 @@
                    (conj :voters-apart)
                    (and transfer (not= :moved (:result transfer)))
                    (conj :leadership-not-moved)
-                   (and (= :moved (:result transfer)) (zero? (:ok after 0)))
+                   taken
+                   (conj :lead-not-kept)
+                   (and moved? (zero? (:ok after 0)))
                    (conj :nothing-served-after-the-transfer))]
     {:valid?   (empty? errors)
      :errors   errors
      :digests  digests
      :transfer transfer
+     :taken-by taken
      :after    after}))
 
 (defn recovered-leader-checker
-  "judge, with the operations' counts appended to transfer.txt."
+  "judge, with the operations' counts, and who took the lead on from the
+  target, appended to transfer.txt."
   []
   (reify checker/Checker
     (check [_ test history _]
-      (let [{:keys [transfer after] :as judged} (judge history)]
+      (let [{:keys [transfer taken-by after] :as judged} (judge history)]
         (when transfer
           (spit (store/path! test "transfer.txt")
-                (str "ok=" (:ok after 0) " fail=" (:fail after 0) " info=" (:info after 0) "\n")
+                (str "ok=" (:ok after 0) " fail=" (:fail after 0) " info=" (:info after 0)
+                     " taken_by=" (:node taken-by "-") " taken_ballot=" (:ballot taken-by "-") "\n")
                 :append true))
         judged))))
