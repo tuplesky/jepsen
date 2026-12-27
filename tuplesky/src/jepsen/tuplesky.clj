@@ -454,7 +454,10 @@
                             ; Then the voters' states compared, and
                             ; leadership moved to the last-recovered voter
                             ; with operations through it
-                            ; (jepsen.tuplesky.transfer).
+                            ; (jepsen.tuplesky.transfer). A generator of
+                            ; its own: the workload's may be a lazy seq,
+                            ; and holding its head until here would keep
+                            ; every operation the run drew in memory.
                             (transfer/phases (transfer-seconds opts)
                                              (throttle (:rate opts)
                                                        ; A workload whose
@@ -462,7 +465,7 @@
                                                        ; can't move has its own.
                                                        (or (:late-generator workload)
                                                            (gen/map transfer/fresh-keys
-                                                                    (:generator workload)))))))
+                                                                    (:generator ((workloads workload-name) opts))))))))
                         ; What the workload does once nothing more is asked
                         ; of the cluster.
                         (when-let [epilogue (:epilogue workload)]

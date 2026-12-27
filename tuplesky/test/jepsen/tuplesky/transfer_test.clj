@@ -19,12 +19,13 @@
          (t/parse-digest [2 "error: unrecognized subcommand 'state'"])))
   (is (= {:unsupported true}
          (t/parse-digest [1 "refused: expected `feature activate <name>` or `feature status`"])))
-  (is (= {:unsupported true}
-         (t/parse-digest [127 "timeout: failed to run command '/opt/tuplesky/coordctl'"])))
   ; A voter that is there and doesn't say is an error, not an old build.
   (is (= {:error "cannot reach the node at /opt/tuplesky/n1/admin.sock"}
          (t/parse-digest [2 "cannot reach the node at /opt/tuplesky/n1/admin.sock"])))
   (is (= {:error "exit 124"} (t/parse-digest [124 ""])))
+  ; So is a coordctl the build has and the node lost.
+  (is (= {:error "timeout: failed to run command '/opt/tuplesky/coordctl'"}
+         (t/parse-digest [127 "timeout: failed to run command '/opt/tuplesky/coordctl'"])))
   (is (= {:error "exit 0"} (t/parse-digest [0 nil]))))
 
 (def nodes ["n1" "n2" "n3"])
@@ -61,7 +62,16 @@
                              "differs_at=9 root=" root-b " voters=n3\n")))))
 
 (deftest a-build-without-digests-is-unsupported
-  (is (= :unsupported (t/verdict (fold (zipmap nodes (repeat {:unsupported true}))) nodes))))
+  (is (= :unsupported (t/verdict (fold (zipmap nodes (repeat {:unsupported true}))) nodes)))
+  (testing "a build without coordctl has no way to ask"
+    (is (= {:unsupported true} (t/digest! {:bin-dir "/nonexistent"} "n1"))))
+  (testing "one voter that says so doesn't excuse the others"
+    (is (= :apart (t/verdict (fold {"n1" {:unsupported true} "n2" (answer 9 root-a) "n3" (answer 9 root-a)})
+                             nodes)))
+    (is (= :apart (t/verdict (fold {"n1" {:unsupported true} "n2" {:unsupported true} "n3" {:error "exit 124"}})
+                             nodes)))
+    (is (= :differ (t/verdict (fold {"n1" {:unsupported true} "n2" (answer 9 root-a) "n3" (answer 9 root-b)})
+                              nodes)))))
 
 (deftest render-digests-writes-a-result-line-and-a-line-a-voter
   (is (= (str "result=apart at=transfer bound_s=60 waited_s=60.3 leader=n3\n"
@@ -128,6 +138,17 @@
     (is (= [:voters-apart] (with 11 (nem :digests {:at :transfer :result :apart}))))
     (is (= [:leadership-not-moved] (with 5 (nem :transfer {:result :not-moved}))))
     (is (= [:nothing-served-after-the-transfer] (with 7 (cl :fail))))))
+
+(deftest judge-fails-a-check-that-was-asked-for-and-gave-no-result
+  ; The interpreter completes an op whose nemesis threw with the request's
+  ; own value, and an :error.
+  (let [with (fn [i op] (:errors (t/judge (assoc passing i op))))]
+    (is (= [:check-did-not-run]
+           (with 3 (assoc (nem :digests :barrier) :error "indeterminate: no session"))))
+    (is (= [:check-did-not-run]
+           (with 5 (assoc (nem :transfer nil) :error "indeterminate: no session"))))
+    (is (= [:check-did-not-run]
+           (with 11 (assoc (nem :digests :transfer) :error "indeterminate: no session"))))))
 
 (deftest judge-passes-what-it-cannot-judge
   (testing "a run that never reached its end"

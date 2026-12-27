@@ -21,8 +21,10 @@
   lines as barrier.txt's, and `checker` judges them.
 
   A build without the digest request (a pair's base) is :unsupported and
-  isn't judged on it."
-  (:require [clojure.string :as str]
+  isn't judged on it. Any other check that was asked for and gave no result
+  fails the run (:check-did-not-run)."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [control :as c]
@@ -39,19 +41,35 @@
   1000)
 
 (def ask-again-ms
-  "How long a voter asked to campaign has to lead before it is asked again."
-  10000)
+  "How long a voter asked to campaign has to lead before it is asked again:
+  longer than the 16 s coordd lets a campaign run (election.rs's CEILING),
+  since a second request throws away what the first has collected."
+  20000)
 
 (def transfer-bound-s
   "How long the voter asked has to lead."
   60)
+
+;; The end of the measured run
+
+(def end-of-run
+  "The line each voter's log gets before the first digest. What a voter does
+  from here on is this namespace's doing, so jepsen_summary.py takes no
+  cost, leadership or role from after it."
+  "jepsen.tuplesky: end of the measured run")
+
+(defn mark!
+  "Appends end-of-run to this node's voter's log."
+  [test node]
+  (meh (c/su (c/exec :bash :-c (str "echo '" end-of-run "' >> "
+                                    (db/logfile (db/voter test node)))))))
 
 ;; Digests
 
 (defn parse-digest
   "A voter's `[exit text]` from `coordctl state digest` as {:position p
   :revision r :root hex}; {:unsupported true} where the build's coordctl or
-  coordd has no such request, or the node no coordctl; else {:error text}."
+  coordd has no such request; else {:error text}."
   [[exit text]]
   (let [text (str/trim (or text ""))
         [_ position revision root]
@@ -60,16 +78,15 @@
       (and (= 0 exit) root)
       {:position (parse-long position), :revision (parse-long revision), :root root}
 
-      (or (= 127 exit)
-          (re-find #"unrecognized subcommand|expected `feature activate" text))
+      (re-find #"unrecognized subcommand|expected `feature activate" text)
       {:unsupported true}
 
       :else
       {:error (if (str/blank? text) (str "exit " exit) text)})))
 
-(defn digest!
-  "This node's voter's digest. `coordctl` waits 70 s for a voter that reads
-  its whole state; a paused or dead one is given up on after 75."
+(defn ask-digest!
+  "What this node's voter answers. `coordctl` waits 70 s for a voter that
+  reads its whole state; a paused or dead one is given up on after 75."
   [test node]
   (let [socket (db/admin-socket (db/voter test node))
         out    (meh (c/su (c/exec :bash :-c
@@ -80,6 +97,14 @@
     (if code
       (parse-digest [(parse-long code) text])
       {:error "the node did not answer"})))
+
+(defn digest!
+  "This node's voter's digest; :unsupported from a build without a coordctl
+  to ask with, which db's setup then uploaded to no node."
+  [test node]
+  (if (.exists (io/file (str (:bin-dir test) "/coordctl")))
+    (ask-digest! test node)
+    {:unsupported true}))
 
 (defn step
   "Folds one round of answers into the state: each voter's latest answer
@@ -101,13 +126,16 @@
 
 (defn verdict
   "What the state shows of `nodes`: :differ (two roots at one position, in
-  any round), :unsupported (some voter's build has no digest), :agree
-  (every voter's latest is one position and one root), or :apart."
+  any round), :unsupported (no voter's build has the digest), :agree (every
+  voter's latest is one position and one root), or :apart. The voters run
+  one build, so one that lacks the digest beside one that doesn't is
+  :apart, not a reason to compare nobody."
   [state nodes]
   (let [latest (map #(get-in state [:latest %]) nodes)]
     (cond
       (differing state)                   :differ
-      (some :unsupported latest)          :unsupported
+      (and (seq latest)
+           (every? :unsupported latest))  :unsupported
       (and (seq latest)
            (every? :root latest)
            (apply = (map (juxt :position :root) latest))) :agree
@@ -144,9 +172,11 @@
 (defn compare!
   "Asks every standing voter for its digest until all answer at one
   position, two states show at one position, or `bound-s` has passed;
-  writes digests-<at>.txt and returns the result."
+  writes digests-<at>.txt and returns the result. The first of a run marks
+  the end of what was measured in every log."
   [test at bound-s]
   (let [nodes   (standing test)
+        _       (when (= :barrier at) (c/on-nodes test nodes mark!))
         started (System/nanoTime)
         waited  #(/ (- (System/nanoTime) started) 1e9)]
     (loop [state {}]
@@ -177,14 +207,15 @@
      :caught-up (or (some-> caught-up parse-long) 0)}))
 
 (defn recovery
-  "How often this node's voter was started, when last, and how often its
-  log says it was catching up from a peer's executed history."
+  "How often this node's voter booted, when last, and how often its log says
+  it was catching up from a peer's executed history. A boot is coordd's own
+  first line: Jepsen logs a start for a voter it finds running, too."
   [test node]
   (let [n (db/voter test node)]
     (parse-recovery
       (let [out (meh (c/su (c/exec :bash :-c
                                    (str "l=" (db/logfile n) "; "
-                                        "b=$(grep -c 'Jepsen starting' $l); "
+                                        "b=$(grep -c '^coordd domain=' $l); "
                                         "s=$(stat -c %.6Y " (db/pidfile n) "); "
                                         "u=$(grep -c 'catching up from a peer' $l); "
                                         "echo ${b:-0} ${s:-0} ${u:-0}"))))]
@@ -193,8 +224,9 @@
 (defn last-recovered
   "The voter to lead next, of `recoveries` (node to parse-recovery's), and
   why: the one restarted last; with none restarted (partitions, pauses),
-  the one that caught up from a peer most often; with none of those either,
-  any. The present leader is never picked, so leadership always moves. Nil
+  one that caught up from a peer, the one whose log says so most often (it
+  says so at a boot's first page and then every 64, not when, so this is
+  not always the last of them); with none of those either, any. The present leader is never picked, so leadership always moves. Nil
   with nobody else."
   [recoveries leader]
   (let [others    (sort-by key (dissoc recoveries leader))
@@ -325,16 +357,18 @@
 
 (defn judge
   "The history's :digests and :transfer results, how the operations after
-  the transfer ended, and whether they pass: no two states at one position,
-  every voter at one position, leadership moved, and an operation served
-  under the new leader. A run that never got to them passes (the barrier
-  and the workload's own checker judge it); a build without the digest
-  request isn't judged on it."
+  the transfer ended, and whether they pass: each check that was asked for
+  gave a result, no two states at one position, every voter at one
+  position, leadership moved, and an operation served after it. A run that
+  never got to them passes (the barrier and the workload's own checker
+  judge it); a build without the digest request isn't judged on it."
   [history]
-  (let [done     (fn [f] (->> history
-                              (filter #(and (= :nemesis (:process %)) (= f (:f %))
-                                            (map? (:value %))))
-                              (map :value)))
+  (let [ops      (fn [f] (filter #(and (= :nemesis (:process %)) (= f (:f %))) history))
+        done     (fn [f] (filter map? (map :value (ops f))))
+        ; Each request is an op without a result and then one with; the
+        ; interpreter completes one that threw with the request's value.
+        lost?    (fn [f] (let [values (map :value (ops f))]
+                           (> (count (remove map? values)) (count (filter map? values)))))
         digests  (vec (done :digests))
         transfer (first (done :transfer))
         after    (->> history
@@ -344,6 +378,8 @@
                       (map :type)
                       frequencies)
         errors   (cond-> []
+                   (or (lost? :digests) (lost? :transfer))
+                   (conj :check-did-not-run)
                    (some #(= :differ (:result %)) digests)
                    (conj :states-differ)
                    (some #(= :apart (:result %)) digests)
