@@ -37,10 +37,15 @@
   replicated features."
   (str dir "/coordctl"))
 
+(def ^:dynamic *root*
+  "Where the bundles of the cluster in use are: a restored one's are beside
+  the first one's (jepsen.tuplesky.restore)."
+  dir)
+
 (defn bundle
   "The directory a node's bundle is unpacked to."
   [n]
-  (str dir "/n" n))
+  (str *root* "/n" n))
 
 (defn logfile [n] (str (bundle n) "/coordd.log"))
 
@@ -347,7 +352,8 @@
   features its genesis names (genesis-features). With
   :featureless-genesis, provisions the control, whose genesis names none
   (COORD_HARNESS_FEATURELESS_GENESIS, task-d121 C5c), and throws unless it
-  is one (check-control!)."
+  is one (check-control!). With :restores, a backup's directory, provisions
+  the successor that restores it."
   [test]
   (let [run   (:run-dir test)
         extra (when (:featureless-genesis test)
@@ -356,7 +362,9 @@
     (info "Provisioning a TupleSky domain in" run "for" (hosts-spec test)
           (if extra "with a featureless genesis" ""))
     (apply sh! (str (:bin-dir test) "/coord-harness") "provision"
-           "--dir" run "--hosts" (hosts-spec test) extra)
+           "--dir" run "--hosts" (hosts-spec test)
+           (concat (when-let [backup (:restores test)] ["--restores" backup])
+                   extra))
     (let [[harness genesis] (genesis-features run)]
       (when (:featureless-genesis test)
         (check-control! harness genesis))

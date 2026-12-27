@@ -35,7 +35,8 @@
                     [generator :as gen]
                     [independent :as independent]
                     [random :as rand]]
-            [jepsen.tuplesky.client :as client]))
+            [jepsen.tuplesky [client :as client]
+                             [transfer :as transfer]]))
 
 (def attached
   "How many keys each lease holds."
@@ -252,7 +253,10 @@
             how      (frequencies (map :ended (vals granted)))
             expired  (keep #(when (= :expired (:ended %)) (:after %)) (vals granted))
             failures (into (sorted-map) (filter (comp seq :errors val) by-key))
-            unread   (vec (for [[k a] by-key, :when (= :unknown (:final a))] k))]
+            unread   (vec (for [[k a] by-key
+                                :when (and (= :unknown (:final a))
+                                           (not (transfer/late-key? k)))]
+                            k))]
         {:valid?       (cond (seq failures)                        false
                              (or (seq unread) (empty? expired)) :unknown
                              :else                                 true)
@@ -299,22 +303,22 @@
 
 (defn workload
   "The lease workload. Two clients share a lease, on two voters, so the
-  test's clients must be an even number. Leases are numbered from
-  :key-offset (0), so a test that runs the workload twice gives the second
-  run an offset past every lease of the first."
-  [opts]
-  (let [offset (:key-offset opts 0)
-        ; The highest lease a generator was made for. A generator may be
+  test's clients must be an even number."
+  [_opts]
+  (let [; The highest lease a generator was made for. A generator may be
         ; made and never used; the final reads then find no such lease.
-        used   (atom (dec offset))]
+        used   (atom -1)
+        leases (fn [from]
+                 (independent/concurrent-generator
+                   2
+                   (iterate inc from)
+                   (fn [k]
+                     (when-not (transfer/late-key? k) (swap! used max k))
+                     (lease-generator))))]
     {:client          (client/client)
      :checker         (lease-checker)
-     :generator       (independent/concurrent-generator
-                        2
-                        (iterate inc offset)
-                        (fn [k]
-                          (swap! used max k)
-                          (lease-generator)))
+     :generator       (leases 0)
+     :late-generator  (leases transfer/key-offset)
      :final-generator (gen/phases
                         (gen/sleep settle-secs)
-                        (delay (final-reads offset @used)))}))
+                        (delay (final-reads 0 @used)))}))

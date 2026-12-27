@@ -300,10 +300,17 @@
               (independent/tuple (+ key-offset (key v)) (val v))
               (mapv (fn [[f k x]] [f (+ key-offset k) x]) v)))))
 
+(defn late-key?
+  "Whether a key is one that a workload drew after the transfer. The final
+  reads come before it, so nothing read such a key at the end."
+  [k]
+  (<= key-offset k))
+
 (defn phases
   "The end of a run after its barrier: the digests at the barrier, then,
   with `secs` of operations asked for, the transfer, those operations drawn
-  from `client-gen`, and the digests again."
+  from `client-gen`, which must use keys no earlier one did, and the
+  digests again."
   [secs client-gen]
   (gen/phases
     (gen/log "Digests: comparing every voter's state")
@@ -312,7 +319,7 @@
       (gen/phases
         (gen/log "Transfer: moving leadership to the last-recovered voter")
         (gen/nemesis {:type :info :f :transfer})
-        (gen/clients (gen/time-limit secs (gen/map fresh-keys client-gen)))
+        (gen/clients (gen/time-limit secs client-gen))
         (gen/log "Digests: comparing every voter's state after the transfer")
         (gen/nemesis {:type :info :f :digests :value :transfer})))))
 

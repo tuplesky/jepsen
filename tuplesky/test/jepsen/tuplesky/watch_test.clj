@@ -105,6 +105,15 @@
     (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[0 10 1] [1 12 2] [2 13 3]]) final))))
   (testing "a list without a member"
     (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[2 13 3]]) final))))
+  (testing "a list without a member that a write of unknown outcome deleted"
+    (let [gone (write 4 nil [[4 14] [1 nil]] :info)]
+      (is (= #{} (errors w1 w2 w3 gone (listing 5 4 [[2 13 3] [4 14 4]]) final)))
+      (is (= #{} (errors w1 w2 w3 gone (listing 5 5 [[2 13 3]]) final)))
+      (testing "but not before it was asked for"
+        (is (= #{:bad-list} (errors w1 w2 w3 gone (listing 3.5 3 [[2 13 3]]) final))))
+      (testing "nor when it left the member"
+        (is (= #{:bad-list} (errors w1 w2 w3 gone
+                                    (listing 5 4 [[1 12 2] [2 13 3] [4 14 4]]) final))))))
   (testing "a list beside a write"
     (is (= #{} (errors w1 w2 w3 (listing 2.95 2 [[0 10 1] [1 12 2]]) final))))
   (testing "a write below a revision already answered"

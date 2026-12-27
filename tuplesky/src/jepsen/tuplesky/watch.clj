@@ -42,7 +42,8 @@
                     [client :as jclient]
                     [generator :as gen]
                     [random :as rand]]
-            [jepsen.tuplesky.client :as client]))
+            [jepsen.tuplesky [client :as client]
+                             [transfer :as transfer]]))
 
 (def groups
   "How many groups there are."
@@ -200,9 +201,10 @@
 
 (defn placed
   "What the group's history says of each revision, and where the writes
-  went: {:events {revision events}, :revision {write revision}, :errors}.
-  A revision that only a write's answer names has that write's events, and
-  one that only a list names has none."
+  went: {:events {revision events}, :revision {write revision}, :unplaced
+  writes, :errors}. A revision that no watch covered has the events of its
+  write, as its answer or a list names it. :unplaced are the writes that may
+  have taken effect at a revision that nothing names."
   [ops]
   (let [by-value (writes-by-value ops)
         batches  (for [o ops, :when (and (ok? o) (= :group-watch (:f o)))
@@ -245,7 +247,9 @@
                          (for [[_ v r _] items, :let [w (by-value v)], :when w] [w r]))
         by-write (reduce (fn [m [w r]] (update m w (fnil conj #{}) r)) {} places)
         at       (reduce (fn [m [w r]] (update m r (fnil conj #{}) w)) {} places)]
-    {:events   (merge (into {} (for [[r w] answered] [r (vec (:in w))])) events)
+    {:events   (merge (into {} (for [[w r] places] [r (vec (:in w))])) events)
+     :unplaced (remove #(or (= :fail (:type %)) (by-write %))
+                       (filter #(= :group-write (:f %)) ops))
      :revision (into {} (for [[w rs] by-write] [w (apply min rs)]))
      :at       (into (sorted-map) (for [[r ws] at] [r (first ws)]))
      :errors   {:mismatched (concat mismatched wrong
@@ -281,13 +285,19 @@
 
 (defn list-errors
   "Lists that don't hold each member's newest version at their revision, as
-  far as the writes with a known revision say."
-  [{:keys [events]} ls]
+  far as the writes with a known revision say. A member may be absent because
+  an unplaced write deleted it."
+  [{:keys [events unplaced]} ls]
   (let [; Member to its changes, by revision.
         changes (reduce (fn [m [r es]]
                           (reduce (fn [m [k v]] (update m k (fnil assoc (sorted-map)) r v)) m es))
                         {}
-                        events)]
+                        events)
+        ; Member to when an unplaced write that deletes it was first asked
+        ; for.
+        gone    (reduce (fn [m [k t]] (update m k (fnil min t) t))
+                        {}
+                        (for [w unplaced, [m v] (:in w), :when (nil? v)] [m (:start w)]))]
     (for [l ls
           :let [{:keys [revision items]} (:out l)
                 held (into {} (for [[m v r] items] [m [r v]]))
@@ -296,7 +306,10 @@
                        (for [[m cs] changes
                              :let  [[r v]  (first (rsubseq cs <= revision))
                                     [r' _] (held m)]
-                             :when (and r (if r' (or (< r' r) (and (nil? v) (= r' r))) v))]
+                             :when (and r
+                                        (if r'
+                                          (or (< r' r) (and (nil? v) (= r' r)))
+                                          (and v (< (end-of l) (gone m Long/MAX_VALUE)))))]
                          m))]
           :when (seq bad)]
       (assoc (brief l) :members (vec (take 10 bad))))))
@@ -366,6 +379,7 @@
             watches   (filter #(and (ok? %) (= :group-watch (:f %))) ops)
             finals    (into {}
                             (for [[k ops] by-group
+                                  :when (not (transfer/late-key? k))
                                   :let [last-write (apply max 0 (for [w ops, :when (and (ok? w) (= :group-write (:f w)))]
                                                                   (:out w)))
                                         final      (group-by :node (filter #(and (:final? %) (= :group-watch (:f %))) ops))]
@@ -446,19 +460,19 @@
     {:type :invoke, :f :group-watch, :final? true, :value [k {:ms 2000}]}))
 
 (defn workload
-  "The watch workload. Groups are numbered from :key-offset (0), so a test
-  that runs the workload twice gives the second run an offset past the
-  groups of the first."
-  [opts]
-  (let [offset (:key-offset opts 0)
-        values (atom 0)]
+  "The watch workload."
+  [_opts]
+  (let [values (atom 0)
+        ops    (fn [offset]
+                 (gen/any
+                   (gen/mix (into [(fn [_ _] (list-op offset))
+                                   (fn [_ _] (watch-op offset))]
+                                  (repeat 8 (fn [_ _] (write-op offset values)))))
+                   (gen/delay 15 (repeatedly compact-op))))]
     {:client          (WatchClient. (client/client) nil (atom {}) (atom 0) (atom 0))
      :checker         (watch-checker)
-     :generator       (gen/any
-                        (gen/mix (into [(fn [_ _] (list-op offset))
-                                        (fn [_ _] (watch-op offset))]
-                                       (repeat 8 (fn [_ _] (write-op offset values)))))
-                        (gen/delay 15 (repeatedly compact-op)))
+     :generator       (ops 0)
+     :late-generator  (ops transfer/key-offset)
      :final-generator (gen/phases
                         (gen/sleep settle-secs)
-                        (gen/each-thread (final-watches offset)))}))
+                        (gen/each-thread (final-watches 0)))}))

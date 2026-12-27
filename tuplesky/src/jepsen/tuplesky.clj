@@ -27,6 +27,7 @@
                              [disk :as disk]
                              [lease :as lease]
                              [nemesis :as tn]
+                             [restore :as restore]
                              [session :as session]
                              [transfer :as transfer]
                              [wan :as wan]
@@ -222,7 +223,9 @@
    ; Watch replay and compaction (jepsen.tuplesky.watch).
    :watch    watch/workload
    ; Sessions, revoked and expired (jepsen.tuplesky.session).
-   :session  session/workload})
+   :session  session/workload
+   ; A backup restored into a new cluster (jepsen.tuplesky.restore).
+   :restore  restore/workload})
 
 (def nemeses
   "Faults we know how to inject. :packet disrupts packets on top of the
@@ -372,7 +375,8 @@
                                      (transfer/package (:barrier-seconds opts))
                                      (barrier/lag-package (:lag-follower opts))
                                      (barrier/wipe-package (:wipe-leader opts))
-                                     (disk/package (:fill-disk opts))]})
+                                     (disk/package (:fill-disk opts))
+                                     (:nemesis-package workload)]})
         late          (:activate-after opts)
         wrap          (:wrap-generator workload identity)
         gen           (->> (:generator workload)
@@ -399,6 +403,9 @@
                                             (gen/any
                                               (tn/at at {:type :info :f :fill-disk})
                                               (tn/at (+ at hold) {:type :info :f :clear-disk})))
+                                          ; What the workload has the
+                                          ; nemesis do of its own.
+                                          (:nemesis-generator workload)
                                           (gen/phases (tn/hold-peers-generator
                                                         (:hold-peer-links opts))
                                                       (gen/sleep 5)
@@ -450,7 +457,16 @@
                             ; (jepsen.tuplesky.transfer).
                             (transfer/phases (transfer-seconds opts)
                                              (throttle (:rate opts)
-                                                       (:generator workload))))))]
+                                                       ; A workload whose
+                                                       ; operations fresh-keys
+                                                       ; can't move has its own.
+                                                       (or (:late-generator workload)
+                                                           (gen/map transfer/fresh-keys
+                                                                    (:generator workload)))))))
+                        ; What the workload does once nothing more is asked
+                        ; of the cluster.
+                        (when-let [epilogue (:epilogue workload)]
+                          (epilogue (partial throttle (:rate opts)))))]
     (merge tests/noop-test
            opts
            {:name            (test-name "tuplesky" opts)

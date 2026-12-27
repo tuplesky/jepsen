@@ -34,7 +34,8 @@
                     [independent :as independent]
                     [random :as rand]]
             [jepsen.tuplesky [client :as client]
-                             [db :as db]]))
+                             [db :as db]
+                             [transfer :as transfer]]))
 
 (def staleness-secs
   "How long a voter that hasn't applied a revocation may still answer reads
@@ -176,7 +177,9 @@
                            (for [[k os] (group-by :key os)] [k (analyze os)]))
             how      (frequencies (keep :ended (vals by-key)))
             failures (into (sorted-map) (filter (comp seq :errors val) by-key))
-            unread   (vec (for [[k a] by-key, :when (not (:read? a))] k))
+            unread   (vec (for [[k a] by-key
+                                :when (not (or (:read? a) (transfer/late-key? k)))]
+                            k))
             revokes  (filter #(= :session-revoke (:f %)) os)]
         {:valid?         (cond (seq failures)                           false
                                (or (seq unread) (not (:revoked how))
@@ -288,21 +291,22 @@
 
 (defn workload
   "The session workload. Two clients share a session, on two voters, so the
-  test's clients must be an even number. Sessions are numbered from
-  :key-offset (0), so a test that runs the workload twice gives the second
-  run an offset past every session of the first."
-  [opts]
+  test's clients must be an even number."
+  [_opts]
   (let [values      (atom 0)
         credentials (atom (sorted-map))
         credential! (fn [k lifetime]
                       (get (swap! credentials update k
                                   #(or % {:issued   (quot (System/currentTimeMillis) 1000)
                                           :lifetime lifetime}))
-                           k))]
+                           k))
+        sessions    (fn [from]
+                      (independent/concurrent-generator
+                        2
+                        (iterate inc from)
+                        (fn [k] (session-generator (partial credential! k) values))))]
     {:client          (Client. (client/client))
      :checker         (session-checker)
-     :generator       (independent/concurrent-generator
-                        2
-                        (iterate inc (:key-offset opts 0))
-                        (fn [k] (session-generator (partial credential! k) values)))
+     :generator       (sessions 0)
+     :late-generator  (sessions transfer/key-offset)
      :final-generator (delay (final-reads @credentials))}))
