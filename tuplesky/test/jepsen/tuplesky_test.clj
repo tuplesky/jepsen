@@ -236,3 +236,19 @@
     (is (seq (:errors (parse ["--fill-disk" "60"]))))
     (is (seq (:errors (parse ["--fill-disk" "0:30"]))))
     (is (seq (:errors (parse ["--fill-disk" "60:0"]))))))
+
+(deftest transfer-seconds-option
+  (let [parse #(cli/parse-opts % t/cli-opts)]
+    (is (nil? (:transfer-seconds (:options (parse [])))))
+    (is (= 0 (:transfer-seconds (:options (parse ["--transfer-seconds" "0"])))))
+    (is (seq (:errors (parse ["--transfer-seconds" "-1"])))))
+  (testing "a run that takes a voter down or cuts one off moves the lead"
+    (is (= 10 (t/transfer-seconds {:nemesis [:kill]})))
+    (is (= 10 (t/transfer-seconds {:nemesis [] :lag-follower 30})))
+    (is (= 10 (t/transfer-seconds {:nemesis [] :wipe-leader 60})))
+    (is (= 10 (t/transfer-seconds {:nemesis [] :fill-disk {:at 60 :hold 30}}))))
+  (testing "a fault-free run doesn't, unless asked"
+    (is (= 0 (t/transfer-seconds {:nemesis []})))
+    (is (= 5 (t/transfer-seconds {:nemesis [] :transfer-seconds 5}))))
+  (testing "what's asked for wins"
+    (is (= 0 (t/transfer-seconds {:nemesis [:kill] :transfer-seconds 0})))))
