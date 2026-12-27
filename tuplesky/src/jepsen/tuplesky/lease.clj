@@ -276,15 +276,15 @@
 
 (defn lease-generator
   "One lease's operations: the grant, 5 to 20 seconds of use, for one lease
-  in three a revocation, then reads until its TTL has passed with time to
-  spare."
+  in three a revocation, then reads until its TTL has passed twice over with
+  time to spare, so a failover that arms it again is mostly seen to its end."
   []
   (let [secs (rand/nth ttls)]
     (gen/phases
       (gen/once (grant secs))
       (gen/time-limit (+ 5 (rand/long 16)) (gen/mix [attach renew ttl look]))
       (when (zero? (rand/long 3)) (gen/once revoke))
-      (gen/time-limit (+ secs 5) (gen/mix [ttl look])))))
+      (gen/time-limit (+ 10 (* 2 secs)) (gen/mix [ttl look])))))
 
 (defn final-reads
   "Reads every lease up to key `last-key`, three times over, so one that a
