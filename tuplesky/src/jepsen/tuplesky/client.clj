@@ -103,7 +103,9 @@
     :read  (let [[k _] (:value op)] {:f "read", :key k})
     :write (let [[k v] (:value op)] {:f "write", :key k, :value v})
     :cas   (let [[k v] (:value op)] {:f "cas", :key k, :value v})
-    (:lease-grant :lease-attach :lease-renew :lease-revoke :lease-ttl :lease-read)
+    :compact {:f "compact", :value (:value op)}
+    (:lease-grant :lease-attach :lease-renew :lease-revoke :lease-ttl :lease-read
+     :group-write :group-list :group-watch)
     (let [[k v] (:value op)] {:f (name (:f op)), :key k, :value v})))
 
 (defn read-only?
@@ -111,7 +113,7 @@
   outcome is the same as it failing."
   [op]
   (case (:f op)
-    (:read :lease-ttl :lease-read) true
+    (:read :lease-ttl :lease-read :group-list :group-watch) true
     :txn  (every? (comp #{:r} first) (:value op))
     false))
 
@@ -122,9 +124,11 @@
     (case type
       :ok (assoc op :type :ok
                  :value (case (:f op)
-                          :txn  (mapv json->mop (:value answer))
+                          :txn     (mapv json->mop (:value answer))
+                          :compact (:value answer)
                           (:read :write :cas :lease-grant :lease-attach :lease-renew
-                           :lease-revoke :lease-ttl :lease-read)
+                           :lease-revoke :lease-ttl :lease-read
+                           :group-write :group-list :group-watch)
                           (independent/tuple (first (:value op))
                                              (:value answer))))
       :fail (assoc op :type :fail, :error (:error answer))

@@ -27,7 +27,8 @@
                              [disk :as disk]
                              [lease :as lease]
                              [nemesis :as tn]
-                             [wan :as wan]]
+                             [wan :as wan]
+                             [watch :as watch]]
             [knossos.model :as model]))
 
 (defn append-workload
@@ -215,7 +216,9 @@
    :wr       wr-workload
    :register register-workload
    ; Leases and their TTLs (jepsen.tuplesky.lease).
-   :lease    lease/workload})
+   :lease    lease/workload
+   ; Watch replay and compaction (jepsen.tuplesky.watch).
+   :watch    watch/workload})
 
 (def nemeses
   "Faults we know how to inject. :packet disrupts packets on top of the
