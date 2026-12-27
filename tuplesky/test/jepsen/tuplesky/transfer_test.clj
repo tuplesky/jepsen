@@ -118,12 +118,17 @@
 (defn nem [f value] {:process :nemesis :type :info :f f :value value})
 (defn cl [type] {:process 3 :type type :f :read :value nil})
 
+(def led
+  "The ballots led by the end of `passing`: n1's before the transfer, n3's
+  from it."
+  {"n1" 2 "n3" 3})
+
 (def passing
   [(cl :invoke) (cl :ok)
    (nem :digests :barrier) (nem :digests {:at :barrier :result :agree})
-   (nem :transfer nil) (nem :transfer {:result :moved :target "n3"})
+   (nem :transfer nil) (nem :transfer {:result :moved :target "n3" :from "n1" :before 2 :after 3})
    (cl :invoke) (cl :ok) (cl :invoke) (cl :info)
-   (nem :digests :transfer) (nem :digests {:at :transfer :result :agree})])
+   (nem :digests :transfer) (nem :digests {:at :transfer :result :agree :led led})])
 
 (deftest judge-passes-a-moved-lead-that-served-and-one-state
   (let [j (t/judge passing)]
@@ -134,10 +139,25 @@
 (deftest judge-fails-on-each-finding
   (let [with (fn [i op] (:errors (t/judge (assoc passing i op))))]
     (is (= [:states-differ] (with 3 (nem :digests {:at :barrier :result :differ}))))
-    (is (= [:states-differ] (with 11 (nem :digests {:at :transfer :result :differ}))))
-    (is (= [:voters-apart] (with 11 (nem :digests {:at :transfer :result :apart}))))
+    (is (= [:states-differ] (with 11 (nem :digests {:at :transfer :result :differ :led led}))))
+    (is (= [:voters-apart] (with 11 (nem :digests {:at :transfer :result :apart :led led}))))
     (is (= [:leadership-not-moved] (with 5 (nem :transfer {:result :not-moved}))))
     (is (= [:nothing-served-after-the-transfer] (with 7 (cl :fail))))))
+
+(deftest judge-fails-a-lead-that-went-on-to-another-voter
+  (let [end    (fn [led] (assoc passing 11 (nem :digests {:at :transfer :result :agree :led led})))
+        judged (fn [led] (select-keys (t/judge (end led)) [:valid? :errors :taken-by]))]
+    (testing "n3 wins ballot 3 and n2 ballot 4 before the first operation, which succeeds, and all agree"
+      (is (= {:valid? false :errors [:lead-not-kept] :taken-by {:node "n2" :ballot 4}}
+             (judged {"n1" 2 "n2" 4 "n3" 3}))))
+    (testing "the voter it was taken from takes it back"
+      (is (= {:node "n1" :ballot 4} (:taken-by (judged {"n1" 4 "n3" 3})))))
+    (testing "n3 leads again after another did: who served is still unknown"
+      (is (= {:node "n2" :ballot 4} (:taken-by (judged {"n2" 4 "n3" 5})))))
+    (testing "n3 campaigning again itself, with nobody between, is still n3"
+      (is (= {:valid? true :errors [] :taken-by nil} (judged {"n1" 2 "n3" 4}))))
+    (testing "nobody read who led at the end"
+      (is (= [:check-did-not-run] (:errors (judged nil)))))))
 
 (deftest judge-fails-a-check-that-was-asked-for-and-gave-no-result
   ; The interpreter completes an op whose nemesis threw with the request's
@@ -156,7 +176,7 @@
   (testing "a build without the digest request, such as a pair's base"
     (is (:valid? (t/judge (assoc passing
                                  3 (nem :digests {:at :barrier :result :unsupported})
-                                 11 (nem :digests {:at :transfer :result :unsupported})))))))
+                                 11 (nem :digests {:at :transfer :result :unsupported :led led})))))))
 
 (deftest package-only-with-a-barrier
   (is (nil? (t/package 0)))
