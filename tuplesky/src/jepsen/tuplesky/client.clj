@@ -106,14 +106,20 @@
     :compact {:f "compact", :value (:value op)}
     (:lease-grant :lease-attach :lease-renew :lease-revoke :lease-ttl :lease-read
      :group-write :group-list :group-watch)
-    (let [[k v] (:value op)] {:f (name (:f op)), :key k, :value v})))
+    (let [[k v] (:value op)] {:f (name (:f op)), :key k, :value v})
+    ; In a session of the test's own (jepsen.tuplesky.session).
+    (:session-write :session-read)
+    (let [[k {:keys [session value]}] (:value op)]
+      (cond-> {:f ({:session-write "write", :session-read "read"} (:f op))
+               :key k, :session (assoc session :key k)}
+        value (assoc :value value)))))
 
 (defn read-only?
   "Whether an operation cannot have an effect, so that not knowing its
   outcome is the same as it failing."
   [op]
   (case (:f op)
-    (:read :lease-ttl :lease-read :group-list :group-watch) true
+    (:read :lease-ttl :lease-read :group-list :group-watch :session-read) true
     :txn  (every? (comp #{:r} first) (:value op))
     false))
 
@@ -126,6 +132,9 @@
                  :value (case (:f op)
                           :txn     (mapv json->mop (:value answer))
                           :compact (:value answer)
+                          (:session-write :session-read)
+                          (let [[k v] (:value op)]
+                            (independent/tuple k (assoc v :value (:value answer))))
                           (:read :write :cas :lease-grant :lease-attach :lease-renew
                            :lease-revoke :lease-ttl :lease-read
                            :group-write :group-list :group-watch)
@@ -133,6 +142,17 @@
                                              (:value answer))))
       :fail (assoc op :type :fail, :error (:error answer))
       :info (assoc op :type :info, :error (:error answer)))))
+
+(defn exchange!
+  "Sends a shim one request and returns its answer, or nil if none came:
+  the shim answers within its own budget, so beyond that and some slack, it
+  is stuck and we stop waiting."
+  [test {:keys [^BufferedWriter out ^BufferedReader in]} request]
+  (.write out ^String (json/generate-string request))
+  (.newLine out)
+  (.flush out)
+  (some-> (read-line-within in (+ (:budget-ms test) 10000))
+          (json/parse-string true)))
 
 (defrecord Client [shim]
   client/Client
@@ -142,23 +162,16 @@
   (setup! [this test])
 
   (invoke! [this test op]
-    (let [{:keys [^BufferedWriter out ^BufferedReader in]} shim
-          line (do (.write out ^String (json/generate-string (request op)))
-                   (.newLine out)
-                   (.flush out)
-                   ; The shim answers within its own budget; beyond that
-                   ; and some slack, it is stuck and we stop waiting.
-                   (read-line-within in (+ (:budget-ms test) 10000)))]
-      (if line
-        (completion op (json/parse-string line true))
-        ; The shim is stopped, so this process's client is gone: end the
-        ; process either way, or a :fail here would leave the next op
-        ; writing to a closed stream.
-        (do (stop-shim! shim)
-            (assoc op
-                   :type         (if (read-only? op) :fail :info)
-                   :error        :shim-unresponsive
-                   :end-process? true)))))
+    (if-let [answer (exchange! test shim (request op))]
+      (completion op answer)
+      ; The shim is stopped, so this process's client is gone: end the
+      ; process either way, or a :fail here would leave the next op
+      ; writing to a closed stream.
+      (do (stop-shim! shim)
+          (assoc op
+                 :type         (if (read-only? op) :fail :info)
+                 :error        :shim-unresponsive
+                 :end-process? true))))
 
   (teardown! [this test])
 

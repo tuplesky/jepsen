@@ -105,18 +105,31 @@
                     (every? (fn [h] (every? (set (str/split h #",")) features))
                             held)))))))
 
-(defn coordctl!
-  "Runs `coordctl feature --socket <voter n's admin socket> <args>` on
-  this node as root, and returns [exit text], whatever its exit: 1 is a
-  refusal (a follower, or a leader still missing a voter's advertisement),
-  2 a node it cannot reach, 124 one that did not answer in 5 s (a paused
-  voter, under --activate-after)."
-  [n & args]
+(defn- admin!
+  "Runs `coordctl <command> --socket <voter n's admin socket> <args>` on
+  this node as root for at most `secs`, and returns [exit text], whatever
+  its exit: 1 is a refusal, 2 a node it cannot reach, 124 one that did not
+  answer in time."
+  [secs command n args]
   (let [out (c/su (c/exec :bash :-c
-                          (str "timeout 5 " coordctl " feature --socket " (admin-socket n) " "
+                          (str "timeout " secs " " coordctl " " command
+                               " --socket " (admin-socket n) " "
                                (str/join " " args) " 2>&1; echo \"exit=$?\"")))
         [_ text code] (re-find #"(?s)^(.*?)\n?exit=(\d+)$" out)]
     [(parse-long code) text]))
+
+(defn coordctl!
+  "`coordctl feature <args>` on voter n: [exit text], as admin!. A follower
+  refuses, and so does a leader still missing a voter's advertisement. A
+  voter paused under --activate-after doesn't answer."
+  [n & args]
+  (admin! 5 "feature" n args))
+
+(defn revoke-session!
+  "`coordctl session revoke <id>` on voter n: [exit text], as admin!. A
+  leader answers within 15 s."
+  [n id]
+  (admin! 20 "session" n ["revoke" id]))
 
 (defn save-status!
   "Keeps voter n's `coordctl feature status` in its features file at `at`,

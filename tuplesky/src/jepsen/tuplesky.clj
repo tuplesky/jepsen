@@ -27,6 +27,7 @@
                              [disk :as disk]
                              [lease :as lease]
                              [nemesis :as tn]
+                             [session :as session]
                              [transfer :as transfer]
                              [wan :as wan]
                              [watch :as watch]]
@@ -219,7 +220,9 @@
    ; Leases and their TTLs (jepsen.tuplesky.lease).
    :lease    lease/workload
    ; Watch replay and compaction (jepsen.tuplesky.watch).
-   :watch    watch/workload})
+   :watch    watch/workload
+   ; Sessions, revoked and expired (jepsen.tuplesky.session).
+   :session  session/workload})
 
 (def nemeses
   "Faults we know how to inject. :packet disrupts packets on top of the
