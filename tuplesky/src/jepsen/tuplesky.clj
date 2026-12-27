@@ -438,10 +438,13 @@
                             ; Then the voters' states compared, and
                             ; leadership moved to the last-recovered voter
                             ; with operations through it
-                            ; (jepsen.tuplesky.transfer).
+                            ; (jepsen.tuplesky.transfer). A generator of
+                            ; its own: the workload's may be a lazy seq,
+                            ; and holding its head until here would keep
+                            ; every operation the run drew in memory.
                             (transfer/phases (transfer-seconds opts)
                                              (throttle (:rate opts)
-                                                       (:generator workload))))))]
+                                                       (:generator ((workloads workload-name) opts)))))))]
     (merge tests/noop-test
            opts
            {:name            (test-name "tuplesky" opts)

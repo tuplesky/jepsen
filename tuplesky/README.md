@@ -258,16 +258,21 @@ can't show (`jepsen.tuplesky.barrier`, `jepsen.tuplesky.transfer`):
    (`digests-barrier.txt`).
 3. **The transfer:** the voter that recovered last is asked to lead, as an
    operator would (`SIGUSR1`): the one restarted last, or, with none
-   restarted, the one that caught up from a peer most often. The present
+   restarted, one whose log says it caught up from a peer. The present
    leader is never picked, so leadership always moves. The workload then
    runs through it on keys the run has not used (`transfer.txt`).
 4. **The digests again**, after what the recovered voter ordered
    (`digests-transfer.txt`).
 
 The `:recovered-leader` checker fails the run when two states show at one
-position, the voters don't reach one position, leadership doesn't move, or
-no operation is served after it. A build without the digest request is not
-judged on its digests.
+position, the voters don't reach one position, leadership doesn't move, no
+operation is served after it, or one of these checks was started and gave no
+result. A build without the digest request is not judged on its digests.
+
+Before the first digest each voter's `coordd.log` gets the line
+`jepsen.tuplesky: end of the measured run`. TupleSky's `jepsen_summary.py`
+takes no cost, leadership or role from after it, since they are these
+checks' own.
 
 The UDP ports must be open between nodes, and from the control node to every
 node's API port.
