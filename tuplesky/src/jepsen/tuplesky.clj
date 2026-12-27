@@ -25,6 +25,7 @@
                              [client :as client]
                              [db :as db]
                              [disk :as disk]
+                             [lease :as lease]
                              [nemesis :as tn]
                              [wan :as wan]]
             [knossos.model :as model]))
@@ -212,7 +213,9 @@
 (def workloads
   {:append   append-workload
    :wr       wr-workload
-   :register register-workload})
+   :register register-workload
+   ; Leases and their TTLs (jepsen.tuplesky.lease).
+   :lease    lease/workload})
 
 (def nemeses
   "Faults we know how to inject. :packet disrupts packets on top of the

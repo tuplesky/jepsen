@@ -102,14 +102,16 @@
     :txn   {:f "txn", :value (mapv mop->json (:value op))}
     :read  (let [[k _] (:value op)] {:f "read", :key k})
     :write (let [[k v] (:value op)] {:f "write", :key k, :value v})
-    :cas   (let [[k v] (:value op)] {:f "cas", :key k, :value v})))
+    :cas   (let [[k v] (:value op)] {:f "cas", :key k, :value v})
+    (:lease-grant :lease-attach :lease-renew :lease-revoke :lease-ttl :lease-read)
+    (let [[k v] (:value op)] {:f (name (:f op)), :key k, :value v})))
 
 (defn read-only?
   "Whether an operation cannot have an effect, so that not knowing its
   outcome is the same as it failing."
   [op]
   (case (:f op)
-    :read true
+    (:read :lease-ttl :lease-read) true
     :txn  (every? (comp #{:r} first) (:value op))
     false))
 
@@ -121,7 +123,8 @@
       :ok (assoc op :type :ok
                  :value (case (:f op)
                           :txn  (mapv json->mop (:value answer))
-                          (:read :write :cas)
+                          (:read :write :cas :lease-grant :lease-attach :lease-renew
+                           :lease-revoke :lease-ttl :lease-read)
                           (independent/tuple (first (:value op))
                                              (:value answer))))
       :fail (assoc op :type :fail, :error (:error answer))
