@@ -1,0 +1,143 @@
+(ns jepsen.tuplesky.transfer-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [jepsen.independent :as independent]
+            [jepsen.nemesis]
+            [jepsen.tuplesky.transfer :as t]))
+
+(def root-a (apply str (repeat 64 "a")))
+(def root-b (apply str (repeat 64 "b")))
+
+(defn answer [position root] {:position position :revision 7 :root root})
+
+(deftest parse-digest-reads-an-answer-a-refusal-and-an-old-build
+  (is (= (answer 120 root-a)
+         (t/parse-digest [0 (str "position 120 revision 7 floor 0 lease-authority 1 rows 40 root "
+                                 root-a "\n")])))
+  ; A pair's base: its coordctl, or its coordd, doesn't know the request.
+  (is (= {:unsupported true}
+         (t/parse-digest [2 "error: unrecognized subcommand 'state'"])))
+  (is (= {:unsupported true}
+         (t/parse-digest [1 "refused: expected `feature activate <name>` or `feature status`"])))
+  (is (= {:unsupported true}
+         (t/parse-digest [127 "timeout: failed to run command '/opt/tuplesky/coordctl'"])))
+  ; A voter that is there and doesn't say is an error, not an old build.
+  (is (= {:error "cannot reach the node at /opt/tuplesky/n1/admin.sock"}
+         (t/parse-digest [2 "cannot reach the node at /opt/tuplesky/n1/admin.sock"])))
+  (is (= {:error "exit 124"} (t/parse-digest [124 ""])))
+  (is (= {:error "exit 0"} (t/parse-digest [0 nil]))))
+
+(def nodes ["n1" "n2" "n3"])
+
+(defn fold [& rounds] (reduce t/step {} rounds))
+
+(deftest voters-agree-only-at-one-position-with-one-root
+  (is (= :agree (t/verdict (fold {"n1" (answer 9 root-a) "n2" (answer 9 root-a) "n3" (answer 9 root-a)})
+                           nodes)))
+  (testing "a voter at another position is asked again, whatever its root"
+    (let [s (fold {"n1" (answer 9 root-a) "n2" (answer 9 root-a) "n3" (answer 8 root-b)})]
+      (is (= :apart (t/verdict s nodes)))
+      (is (= :agree (t/verdict (t/step s {"n1" (answer 9 root-a) "n2" (answer 9 root-a)
+                                          "n3" (answer 9 root-a)})
+                               nodes)))))
+  (testing "a voter that doesn't answer agrees with nobody"
+    (is (= :apart (t/verdict (fold {"n1" (answer 9 root-a) "n2" (answer 9 root-a)
+                                    "n3" {:error "exit 124"}})
+                             nodes))))
+  (testing "no voter at all is not agreement"
+    (is (= :apart (t/verdict {} [])))))
+
+(deftest two-roots-at-one-position-differ-in-any-round
+  (is (= :differ (t/verdict (fold {"n1" (answer 9 root-a) "n2" (answer 9 root-b) "n3" (answer 9 root-a)})
+                            nodes)))
+  ; n3 passed position 9 a round after n1 did, and the last round agrees.
+  (let [s (fold {"n1" (answer 9 root-a) "n2" (answer 9 root-a) "n3" (answer 8 root-a)}
+                {"n1" (answer 10 root-a) "n2" (answer 10 root-a) "n3" (answer 9 root-b)}
+                {"n1" (answer 10 root-a) "n2" (answer 10 root-a) "n3" (answer 10 root-a)})]
+    (is (= :differ (t/verdict s nodes)))
+    (is (= {9 {root-a #{"n1" "n2"} root-b #{"n3"}}} (t/differing s)))
+    (is (str/ends-with? (t/render-digests {:at :barrier :result :differ :bound-s 60 :waited-s 2.0} s nodes)
+                        (str "differs_at=9 root=" root-a " voters=n1,n2\n"
+                             "differs_at=9 root=" root-b " voters=n3\n")))))
+
+(deftest a-build-without-digests-is-unsupported
+  (is (= :unsupported (t/verdict (fold (zipmap nodes (repeat {:unsupported true}))) nodes))))
+
+(deftest render-digests-writes-a-result-line-and-a-line-a-voter
+  (is (= (str "result=apart at=transfer bound_s=60 waited_s=60.3 leader=n3\n"
+              "node=n1 position=9 revision=7 root=" root-a "\n"
+              "node=n2 position=- revision=- root=- why=exit_124\n"
+              "node=n3 position=- revision=- root=- why=not-asked\n")
+         (t/render-digests {:at :transfer :result :apart :bound-s 60 :waited-s 60.31 :leader "n3"}
+                           (fold {"n1" (answer 9 root-a) "n2" {:error "exit 124"}})
+                           nodes))))
+
+(deftest parse-recovery-reads-boots-start-and-catch-ups
+  (is (= {:boots 3 :started 1766.5 :caught-up 2} (t/parse-recovery "3 1766.500000 2\n")))
+  (is (= {:boots 0 :started 0.0 :caught-up 0} (t/parse-recovery nil))))
+
+(deftest the-last-recovered-voter-leads-next
+  (let [r (fn [boots started caught-up] {:boots boots :started started :caught-up caught-up})]
+    (testing "the one restarted last, whoever caught up most"
+      (is (= {:node "n3" :why :restarted-last}
+             (t/last-recovered {"n1" (r 1 10.0 9) "n2" (r 2 50.0 1) "n3" (r 2 60.0 0)} "n1"))))
+    (testing "never the present leader, though it restarted last"
+      (is (= {:node "n2" :why :restarted-last}
+             (t/last-recovered {"n1" (r 1 10.0 0) "n2" (r 2 50.0 0) "n3" (r 2 60.0 0)} "n3"))))
+    (testing "without a restart, the one that caught up from a peer"
+      (is (= {:node "n2" :why :caught-up}
+             (t/last-recovered {"n1" (r 1 10.0 0) "n2" (r 1 10.0 2) "n3" (r 1 11.0 0)} "n1"))))
+    (testing "with nobody recovered, any other"
+      (is (= {:node "n2" :why :none-recovered}
+             (t/last-recovered {"n1" (r 1 10.0 0) "n2" (r 1 10.0 0) "n3" (r 1 11.0 0)} "n1"))))
+    (is (nil? (t/last-recovered {"n1" (r 1 10.0 0)} "n1")))))
+
+(deftest render-transfer-writes-one-line
+  (is (= (str "result=moved target=n3 why=restarted-last from=n1 ballot_before=4 ballot_after=6 "
+              "waited_s=1.2\n")
+         (t/render-transfer {:result :moved :target "n3" :why :restarted-last :from "n1"
+                             :before 4 :after 6 :waited-s 1.21}))))
+
+(deftest fresh-keys-shifts-every-key-and-nothing-else
+  (is (= {:f :txn :value [[:r (+ t/key-offset 3) nil] [:append (+ t/key-offset 4) 7]]}
+         (t/fresh-keys {:f :txn :value [[:r 3 nil] [:append 4 7]]})))
+  (let [{:keys [value]} (t/fresh-keys {:f :cas :value (independent/tuple 2 [1 4])})]
+    (is (independent/tuple? value))
+    (is (= [(+ t/key-offset 2) [1 4]] [(key value) (val value)]))))
+
+(defn nem [f value] {:process :nemesis :type :info :f f :value value})
+(defn cl [type] {:process 3 :type type :f :read :value nil})
+
+(def passing
+  [(cl :invoke) (cl :ok)
+   (nem :digests :barrier) (nem :digests {:at :barrier :result :agree})
+   (nem :transfer nil) (nem :transfer {:result :moved :target "n3"})
+   (cl :invoke) (cl :ok) (cl :invoke) (cl :info)
+   (nem :digests :transfer) (nem :digests {:at :transfer :result :agree})])
+
+(deftest judge-passes-a-moved-lead-that-served-and-one-state
+  (let [j (t/judge passing)]
+    (is (:valid? j))
+    ; Only what ended after the transfer counts.
+    (is (= {:ok 1 :info 1} (:after j)))))
+
+(deftest judge-fails-on-each-finding
+  (let [with (fn [i op] (:errors (t/judge (assoc passing i op))))]
+    (is (= [:states-differ] (with 3 (nem :digests {:at :barrier :result :differ}))))
+    (is (= [:states-differ] (with 11 (nem :digests {:at :transfer :result :differ}))))
+    (is (= [:voters-apart] (with 11 (nem :digests {:at :transfer :result :apart}))))
+    (is (= [:leadership-not-moved] (with 5 (nem :transfer {:result :not-moved}))))
+    (is (= [:nothing-served-after-the-transfer] (with 7 (cl :fail))))))
+
+(deftest judge-passes-what-it-cannot-judge
+  (testing "a run that never reached its end"
+    (is (:valid? (t/judge [(cl :invoke) (cl :ok)]))))
+  (testing "a build without the digest request, such as a pair's base"
+    (is (:valid? (t/judge (assoc passing
+                                 3 (nem :digests {:at :barrier :result :unsupported})
+                                 11 (nem :digests {:at :transfer :result :unsupported})))))))
+
+(deftest package-only-with-a-barrier
+  (is (nil? (t/package 0)))
+  (is (nil? (t/package nil)))
+  (is (= #{:digests :transfer} (jepsen.nemesis/fs (:nemesis (t/package 60))))))

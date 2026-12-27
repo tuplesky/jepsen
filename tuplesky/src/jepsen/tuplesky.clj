@@ -26,6 +26,7 @@
                              [db :as db]
                              [disk :as disk]
                              [nemesis :as tn]
+                             [transfer :as transfer]
                              [wan :as wan]]
             [knossos.model :as model]))
 
@@ -314,6 +315,20 @@
                 (str (str/join " " (for [[k v] (sort-by key s)] (str (name k) "=" v))) "\n")))
         (assoc s :valid? true)))))
 
+(defn transfer-seconds
+  "How long the clients run after leadership moves to the last-recovered
+  voter: --transfer-seconds, or else 10 in a run that takes a voter down or
+  cuts one off, and 0 (no transfer) in one that does not, which measures
+  throughput and has nobody recovered."
+  [opts]
+  (or (:transfer-seconds opts)
+      (if (or (seq (:nemesis opts))
+              (pos? (:lag-follower opts 0))
+              (pos? (:wipe-leader opts 0))
+              (:fill-disk opts))
+        10
+        0)))
+
 (defn tuplesky-test
   "Constructs a test from parsed CLI options."
   [opts]
@@ -345,6 +360,7 @@
                          :extra     [(db/late-activation-package
                                        (:activate-after opts))
                                      (barrier/package (:barrier-seconds opts))
+                                     (transfer/package (:barrier-seconds opts))
                                      (barrier/lag-package (:lag-follower opts))
                                      (barrier/wipe-package (:wipe-leader opts))
                                      (disk/package (:fill-disk opts))]})
@@ -418,7 +434,14 @@
                         (when (pos? (:barrier-seconds opts 0))
                           (gen/phases
                             (gen/log "Barrier: waiting for every voter")
-                            (gen/nemesis {:type :info :f :barrier}))))]
+                            (gen/nemesis {:type :info :f :barrier})
+                            ; Then the voters' states compared, and
+                            ; leadership moved to the last-recovered voter
+                            ; with operations through it
+                            ; (jepsen.tuplesky.transfer).
+                            (transfer/phases (transfer-seconds opts)
+                                             (throttle (:rate opts)
+                                                       (:generator workload))))))]
     (merge tests/noop-test
            opts
            {:name            (test-name "tuplesky" opts)
@@ -442,6 +465,8 @@
                                 :crash      (checker/log-file-pattern
                                               #"panicked at" "coordd.log")
                                 :shims      (shim-stats-checker)
+                                :recovered-leader
+                                (transfer/recovered-leader-checker)
                                 :workload   (:checker workload)})})))
 
 (def cli-opts
@@ -517,6 +542,10 @@
 
    [nil "--barrier-seconds SECONDS" "After the final reads, with the clients stopped, how long every voter has to reach the highest executed position any voter reports (barrier.txt in the store; jepsen.tuplesky.barrier). 0 for no barrier."
     :default 60
+    :parse-fn parse-long
+    :validate [(complement neg?) "Must not be negative"]]
+
+   [nil "--transfer-seconds SECONDS" "After the barrier, move leadership to the voter that recovered last (SIGUSR1, as an operator would) and run the workload on fresh keys for this long through it, then compare every voter's state digest again (jepsen.tuplesky.transfer). 0 for no transfer; without this, 10 in a run with faults and 0 in one without. Needs the barrier; with --barrier-seconds 0 there is none."
     :parse-fn parse-long
     :validate [(complement neg?) "Must not be negative"]]
 

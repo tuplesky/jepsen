@@ -232,6 +232,8 @@ Useful options:
 | `--budget-ms` | 10000 | how long an operation may take before it is `info` |
 | `--nemesis-interval` | 30 | seconds between fault operations |
 | `--recovery-time` | 60 | seconds to wait after healing, before the final reads |
+| `--barrier-seconds` | 60 | after the final reads, how long every voter has to reach the highest executed position any voter reports, and then to answer with one state digest at one position; 0 for neither |
+| `--transfer-seconds` | 10 with faults, 0 without | after the barrier, move leadership to the voter that recovered last and run the workload on fresh keys for this long through it (below); 0 for no transfer |
 | `--rate` | 20 | operations per second; 0 for unthrottled |
 | `--key-count` | 3 | keys in play at once, in the append and wr workloads |
 | `--key-dist` | exponential | how the append and wr workloads pick among those keys: `exponential` (Elle's default, a few hot keys) or `uniform` |
@@ -243,6 +245,29 @@ Useful options:
 | `--featureless-genesis` | off | provision the control, a genesis naming no replicated feature (`COORD_HARNESS_FEATURELESS_GENESIS`, task-d121 C5c), where alpha's names `release-at-execution` and `decided-nothing`; the test fails at setup if the harness provisions one that names any. With or without it, every voter must start with exactly the features its genesis names, once every voter is submittable and before `--activate`, or the test fails at setup; each voter's status then comes with its log (`features-genesis.txt`; a voter without an admin socket, a build before task-d99, says so and is not checked) |
 | `--voter-workers` | unset | tokio worker threads per voter (`TOKIO_WORKER_THREADS`); unset is tokio's one per host core, which voters sharing a host each take |
 | `--voter-env` | none | `NAME=VALUE`, an environment variable every voter starts with; repeat for more |
+
+### How a run ends
+
+After the final reads the clients stop, and the run asks what the history
+can't show (`jepsen.tuplesky.barrier`, `jepsen.tuplesky.transfer`):
+
+1. **The barrier:** every voter reaches the highest executed position
+   (`barrier.txt`).
+2. **The digests:** every voter gives the digest of its replicated state
+   (`coordctl state digest`), and digests at one position must be equal
+   (`digests-barrier.txt`).
+3. **The transfer:** the voter that recovered last is asked to lead, as an
+   operator would (`SIGUSR1`): the one restarted last, or, with none
+   restarted, the one that caught up from a peer most often. The present
+   leader is never picked, so leadership always moves. The workload then
+   runs through it on keys the run has not used (`transfer.txt`).
+4. **The digests again**, after what the recovered voter ordered
+   (`digests-transfer.txt`).
+
+The `:recovered-leader` checker fails the run when two states show at one
+position, the voters don't reach one position, leadership doesn't move, or
+no operation is served after it. A build without the digest request is not
+judged on its digests.
 
 The UDP ports must be open between nodes, and from the control node to every
 node's API port.
