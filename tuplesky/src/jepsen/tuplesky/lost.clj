@@ -1,74 +1,68 @@
 (ns jepsen.tuplesky.lost
-  "Whether writes of unknown outcome explain what a list lacks.
+  "Whether writes of unknown outcome explain what lists of one revision lack.
 
-  A list of a group at some revision lacks members that a known write put
-  last. That is right only if writes whose answers were lost deleted them,
-  each at a revision of its own that no other write has. Such a write did all
-  of its changes: a member that it deleted isn't there in an older version,
-  and one that it put is there, unless something replaced it later. That may
-  be another lost write, which has to fit in the same way.
+  A list lacks members that a known write put last. That is right only if
+  writes whose answers were lost deleted them, each at a revision of its own
+  that no other write has. Such a write did all of its changes: what it put is
+  there too, unless something replaced it later. That may be another lost
+  write, which has to fit in the same way.
 
   `explained?` looks for revisions that fit all of it at once. The writes are
-  {:id, :above and :upto, the revisions that it has to lie between, :deletes,
-  the set of members that it deletes, and :puts, those that it puts and the
-  list lacks}.")
-
-(defn- deadlines
-  "Each job's last revision, given that a job is before those that `edges`, as
-  [before after], put after it."
-  [jobs edges]
-  (reduce (fn [upto _]
-            (reduce (fn [upto [a b]] (update upto a min (dec (upto b)))) upto edges))
-          (into {} (for [[id j] jobs] [id (:upto j)]))
-          jobs))
+  {:id, :revisions, the ones that it may have, :deletes, the set of members
+  that it deletes, and :puts, those that it puts and a list lacks}.")
 
 (defn- fits?
-  "Whether each job can have one of the `free` revisions, a sorted set, for
-  itself. Gives each revision in turn to the job that has to be done first."
-  [free jobs edges]
-  (let [upto (deadlines jobs edges)]
-    (loop [left (set (keys jobs))
-           free (when (seq jobs) (subseq free > (reduce min (map :above (vals jobs)))))]
-      (cond (empty? left) true
-            (empty? free) false
+  "Whether each job, as {id revisions}, can have a revision for itself, with
+  each of the `edges`, as [before after], in order. Goes through the revisions
+  with every set of jobs that may be left at each."
+  [jobs edges]
+  (let [last-of (update-vals jobs #(reduce max 0 %))
+        ready?  (fn [left id] (not-any? (fn [[a b]] (and (= b id) (left a))) edges))]
+    (loop [states #{(set (keys jobs))}
+           slots  (sort (distinct (mapcat val jobs)))]
+      (cond (states #{})   true
+            (empty? slots) false
             :else
-            (let [r     (first free)
-                  ready (filter (fn [id]
-                                  (and (< (:above (jobs id)) r)
-                                       (not-any? (fn [[a b]] (and (= b id) (left a))) edges)))
-                                left)]
-              (cond (some #(< (upto %) r) left) false
-                    (empty? ready)              (recur left (rest free))
-                    :else (recur (disj left (apply min-key upto ready)) (rest free))))))))
+            (let [r (first slots)]
+              (recur (into #{}
+                           (comp (mapcat (fn [left]
+                                           (cons left
+                                                 (for [id left
+                                                       :when (and (contains? (jobs id) r)
+                                                                  (ready? left id))]
+                                                   (disj left id)))))
+                                 (filter (fn [left] (every? #(< r (last-of %)) left))))
+                           states)
+                     (rest slots)))))))
 
 (defn- solve
   "Whether the goals can be met beside the jobs, which are the writes that have
-  to have happened. A goal is [:gone member r], a deletion above revision r, or
-  [:replaced member id], one of what the job put."
-  [{:keys [writes free deleted] :as given} jobs edges goals]
+  to have happened, each with the revisions left to it. A goal is [:gone member
+  r], a deletion above revision r, or [:replaced member id], one of what the
+  job put."
+  [{:keys [writes deleted] :as given} jobs edges goals]
   (if-let [[kind member after] (first goals)]
-    (let [deleters (filter #((:deletes %) member) writes)
-          go       (fn [jobs edges goals]
-                     (and (fits? free jobs edges) (solve given jobs edges goals)))
+    (let [go   (fn [id revisions edges goals]
+                 (let [jobs (assoc jobs id (set revisions))]
+                   (and (fits? jobs edges) (solve given jobs edges goals))))
           ; With this write as the one that deletes the member.
-          with     (fn [{:keys [id puts] :as w}]
-                     (let [job   (cond-> (jobs id (select-keys w [:above :upto]))
-                                   (= :gone kind) (update :above max after))]
-                       (go (assoc jobs id job)
-                           (cond-> edges (= :replaced kind) (conj [after id]))
-                           (concat (when-not (jobs id) (for [m puts] [:replaced m id]))
-                                   (rest goals)))))]
+          with (fn [{:keys [id revisions puts]}]
+                 (let [had (jobs id)]
+                   (go id
+                       (cond->> (or had revisions) (= :gone kind) (filter #(< after %)))
+                       (cond-> edges (= :replaced kind) (conj [after id]))
+                       (concat (when-not had (for [m puts] [:replaced m id]))
+                               (rest goals)))))]
       (boolean
         (or (when-let [r (and (= :replaced kind) (deleted member))]
-              (go (update-in jobs [after :upto] min (dec r)) edges (rest goals)))
-            (some with deleters))))
+              (go after (filter #(< % r) (jobs after)) edges (rest goals)))
+            (some with (filter #((:deletes %) member) writes)))))
     true))
 
 (defn explained?
   "Whether the writes can have deleted every one of `members`, as [member r],
-  after its last known change at revision r. `free` are the revisions that no
-  write is known to have, sorted, and `deleted` the last known deletion of
-  other members, by member."
-  [writes free deleted members]
-  (solve {:writes writes, :free free, :deleted deleted} {} #{}
+  after it was last there at revision r. `deleted` has the last known deletion
+  of other members, by member."
+  [writes deleted members]
+  (solve {:writes writes, :deleted deleted} {} #{}
          (for [[m r] members] [:gone m r])))

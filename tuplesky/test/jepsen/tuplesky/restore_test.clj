@@ -160,6 +160,28 @@
     (is (= #{:missing} (errors written (lost-delete 2.05 1 2) restored
                                (lists 51 0 6 [[3 13 6]]) replayed ended renewed stopped)))))
 
+(deftest deletes-in-two-groups
+  ; Member 2 of either group may have been deleted, but only at revision 7.
+  (let [point {:revision 9, :position 12}
+        lacks (fn [items & ops]
+                (apply errors attached ended stopped
+                       (write 1 0 [[1 11] [2 12]] 5)
+                       (write 1.2 1 [[1 13] [2 14]] 6)
+                       (op 2 2 2.1 :group-write [0 [[1 15] [2 nil]]] :info nil)
+                       (op 3 2 2.1 :group-write [1 [[1 16] [2 nil]]] :info nil)
+                       (write 3 0 [[1 17]] 8)
+                       (write 4 1 [[1 18]] 9)
+                       (nemesis 4.9 :backup point)
+                       (nemesis 50 :restore (assoc point :restored true))
+                       (lists 51 0 9 [[1 17 8]])
+                       (watch 51.5 0 8 9 [[8 [[1 17]]]])
+                       (lists 52 1 9 items)
+                       (write 60 restore/new-offset [[1 19]] 10)
+                       ops))]
+    (is (= #{} (lacks [[1 18 9] [2 14 6]] (watch 52.5 1 8 9 [[9 [[1 18]]]]))))
+    (is (= #{:missing} (lacks [[1 18 9]] (watch 52.5 1 8 9 [[9 [[1 18]]]]))))
+    (is (= #{:missing} (lacks [[1 18 9]])))))
+
 (deftest writes-that-only-the-successor-places
   (let [other (fn [start] (op 2 start (+ start 0.1) :group-write [1 [[1 21]]] :info nil))
         with  (fn [& ops] (apply errors written restored renewed listed ops))]
@@ -203,3 +225,92 @@
          (restore/recovery-point
            "backup source=11 domain=22\nrecovery_point position=12 revision=9 retention_floor=1 root=ab\n")))
   (is (thrown? Exception (restore/recovery-point "nothing"))))
+
+(defn simulated
+  "A history of a domain that does nothing wrong and of its successor, with a
+  third of the writes' answers lost: [operations, the successor's lists of the
+  old groups]. Some lost writes never happened, and some did much later."
+  [seed]
+  (let [r      (java.util.Random. seed)
+        rand!  (fn [n] (.nextInt r (int n)))
+        values (atom 0)
+        ; Each happens at :at, a time between its start and end if its answer
+        ; came.
+        events (vec
+                 (for [i (range 60)
+                       :let [start    (+ 1 (* 0.1 i) (* 0.01 (rand! 9)))
+                             took     (* 0.01 (+ 2 (rand! 20)))
+                             [m & ms] (take (inc (rand! 3)) (iterate #(mod (inc %) 5) (rand! 5)))]]
+                   {:kind    (if (< (rand! 10) 6) :write :list)
+                    :start   start
+                    :end     (+ start took)
+                    :group   (rand! 2)
+                    :process i
+                    :changes (into [[m (swap! values inc)]]
+                                   (for [m ms] [m (when (zero? (rand! 2)) (swap! values inc))]))
+                    :lost?   (zero? (rand! 3))
+                    :late    (rand! 4)
+                    :at      (+ start (* took 0.1 (inc (rand! 8))))}))
+        events (sort-by :at (for [{:keys [kind lost? late] :as e} events]
+                              (if (and (= :write kind) lost?)
+                                (case (int late)
+                                  0 (assoc e :kind :never)
+                                  1 (update e :at + (* 0.1 (rand! 20)))
+                                  e)
+                                e)))
+        items  (fn [state group] (vec (for [[m [v r]] (state group)] [m v r])))
+        [ops states]
+        (reduce (fn [[ops states] {:keys [kind start end group process changes lost? at]}]
+                  (let [state    (peek states)
+                        revision (dec (count states))]
+                    (case kind
+                      :list
+                      [(conj ops (op process start end :group-list [group nil] :ok
+                                     [group {:revision revision, :items (items state group)}]))
+                       states]
+
+                      :never
+                      [(conj ops (op process start end :group-write [group changes] :info nil))
+                       states]
+
+                      :write
+                      (let [revision (inc revision)]
+                        [(conj ops (op process start end :group-write [group changes]
+                                       (if lost? :info :ok) (when-not lost? [group revision])))
+                         (conj states (update state group
+                                              (fn [g]
+                                                (reduce (fn [g [m v]]
+                                                          (if v (assoc g m [v revision])
+                                                                (dissoc g m)))
+                                                        (or g {}) changes))))]))))
+                [[] [{}]]
+                events)
+        point  (- (count states) 1 (rand! 5))
+        backup {:revision point, :position point}]
+    [(concat ops
+             [(nemesis 40 :backup backup)
+              (nemesis 50 :restore (assoc backup :restored true))
+              (write 60 restore/new-offset [[1 1000000]] (inc point))])
+     (for [group [0 1]]
+       [group point (items (states point) group)])]))
+
+(deftest a-restore-with-many-lost-answers
+  (let [results
+        (vec
+          (for [seed (range 300)
+                :let [[ops held] (simulated seed)
+                      check'     (fn [held]
+                                   (apply errors (concat ops
+                                                         (map-indexed
+                                                           (fn [i [group point items]]
+                                                             (lists (+ 51 i) group point items))
+                                                           held))))]]
+            (do (is (= #{} (check' held)) (str "seed " seed))
+                ; Any one member dropped from the first group's list.
+                (let [[[group point items] other] held]
+                  (for [m items]
+                    (contains? (check' [[group point (vec (remove #{m} items))] other])
+                               :missing))))))
+        tally   (frequencies (apply concat results))]
+    ; Not all of them can be told from a delete whose answer was lost.
+    (is (< (* 3 (tally false 0)) (tally true 0)) (pr-str tally))))

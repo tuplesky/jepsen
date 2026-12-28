@@ -259,15 +259,14 @@
   may be among."
   [ops all]
   (let [groups (for [[_ ops] (by-group ops)] [ops (watch/placed ops)])
-        places (map second groups)
-        domain (watch/context places (watch/reached all))]
+        places (map second groups)]
     (apply merge-with concat
            {:stale      (watch/stale all (into {} (map :revision places)))
-            :mismatched (watch/shared-revisions places)}
+            :mismatched (watch/shared-revisions places)
+            :bad-list   (watch/list-errors (for [p places] (assoc p :check (:lists p)))
+                                           (watch/reached all))}
            (for [[ops p] groups]
-             (merge (:errors p)
-                    (watch/watch-errors (:at p) (watches ops))
-                    {:bad-list (watch/list-errors p domain (watch/lists ops))})))))
+             (merge (:errors p) (watch/watch-errors (:at p) (watches ops)))))))
 
 (defn- restored-errors
   "What the successor's answers about the old cluster's groups got wrong,
@@ -279,24 +278,22 @@
                      :let [capped (map (partial cap r) new)
                            both   (concat (old-of k) capped)]]
                  {:new new, :capped capped, :both both, :placed (watch/placed both)})
-        places (map :placed groups)
-        domain (watch/context places reached)]
+        places (map :placed groups)]
     (apply merge-with concat
            ; Writes that only the successor's answers place.
            {:stale      (watch/behind reached
                                       (watch/writes-asked (into {} (map :revision places))))
-            :mismatched (watch/shared-revisions places)}
-           (for [{:keys [new capped both placed]} groups
-                 :let [at-point (update placed :events
-                                        #(into {} (filter (fn [[r' _]] (<= r' r))) %))]]
+            :mismatched (watch/shared-revisions places)
+            :missing    (watch/list-errors (for [{:keys [capped placed]} groups]
+                                             (assoc placed :check (watch/lists capped)))
+                                           reached)}
+           (for [{:keys [new capped both placed]} groups]
              (merge
                ; Whatever the two clusters say differently of one revision.
                (select-keys (:errors placed) [:unwritten :twice :mismatched :deletions])
                (select-keys (watch/watch-errors (:at placed) (watches both))
                             [:disordered :violation])
-               {:missing (concat (watch/list-errors at-point domain (watch/lists capped))
-                                 (:missed (watch/watch-errors (:events at-point)
-                                                              (watches capped))))
+               {:missing (:missed (watch/watch-errors (:events placed) (watches capped)))
                 :kept    (for [o new, :when (and (ok? o) (some #(< r %) (revisions o)))]
                            (update o :out dissoc :items :batches))})))))
 
