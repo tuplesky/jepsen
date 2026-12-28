@@ -263,8 +263,7 @@
     (apply merge-with concat
            {:stale      (watch/stale all (into {} (map :revision places)))
             :mismatched (watch/shared-revisions places)
-            :bad-list   (watch/list-errors (for [p places] (assoc p :check (:lists p)))
-                                           (watch/reached all))}
+            :bad-list   (watch/list-errors places (watch/reached all))}
            (for [[ops p] groups]
              (merge (:errors p) (watch/watch-errors (:at p) (watches ops)))))))
 
@@ -274,19 +273,23 @@
   what the old cluster had `reached` by when, the backup included."
   [r reached old new]
   (let [old-of (by-group old)
-        groups (for [[k new] (by-group new)
-                     :let [capped (map (partial cap r) new)
+        new-of (by-group new)
+        groups (for [k (distinct (mapcat keys [old-of new-of]))
+                     :let [new    (new-of k)
+                           capped (map (partial cap r) new)
                            both   (concat (old-of k) capped)]]
                  {:new new, :capped capped, :both both, :placed (watch/placed both)})
-        places (map :placed groups)]
+        places (map :placed groups)
+        ; A list of the old cluster can be what doesn't fit the successor's.
+        {missing true, bad-list false} (group-by (comp boolean :successor)
+                                                 (watch/list-errors places reached))]
     (apply merge-with concat
            ; Writes that only the successor's answers place.
            {:stale      (watch/behind reached
                                       (watch/writes-asked (into {} (map :revision places))))
             :mismatched (watch/shared-revisions places)
-            :missing    (watch/list-errors (for [{:keys [capped placed]} groups]
-                                             (assoc placed :check (watch/lists capped)))
-                                           reached)}
+            :bad-list   bad-list
+            :missing    missing}
            (for [{:keys [new capped both placed]} groups]
              (merge
                ; Whatever the two clusters say differently of one revision.
@@ -327,7 +330,7 @@
   [history r backed-up nodes]
   (let [cluster  (group-by #(= :successor (:cluster %)) history)
         old      (watch/operations (cluster false))
-        new      (watch/operations (cluster true))
+        new      (map #(assoc % :successor true) (watch/operations (cluster true)))
         [ours theirs] ((juxt filter remove) #(<= new-offset (:key %)) new)
         leases   (filter #(and (#{:lease-ttl :lease-read} (:f %)) (ok? %)) new)
         acked    (filter #(and (ok? %) (= :group-write (:f %))) old)

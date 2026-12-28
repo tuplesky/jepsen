@@ -5,11 +5,15 @@
 (defn write [id revisions puts deletes]
   {:id id, :revisions revisions, :puts puts, :deletes (set deletes)})
 
-(defn explained?
-  "Whether writes explain that these members are absent, all last there at
-  revision 1."
+(defn unexplained
+  "What the writes don't explain of a list at revision 9 without these members,
+  all there at revision 1. `deleted` has members' known deletions."
   [writes members & [deleted]]
-  (lost/explained? writes (or deleted {}) (for [m members] [m 1])))
+  (lost/unexplained writes
+                    (fn [m r] (when-not (< r (get deleted m 0)) 9))
+                    (for [m members] [m 1 9])))
+
+(def explained? (comp empty? unexplained))
 
 (deftest one-write
   (is (explained? [] []))
@@ -48,6 +52,29 @@
       (is (explained? (conj ws (write 3 [2 3 4 5] [] [:q])) [:x]))))
   (testing "where only the second to be tried fits"
     (is (explained? [(write 1 [2] [:p] [:x]) (write 2 [2] [] [:x])] [:x]))))
+
+(deftest what-is-blamed
+  (is (= [[:y 1 9]] (unexplained [(write 1 [2] [] [:x]) (write 2 [2] [] [:y])] [:x :y])))
+  (is (= [[:x 1 9]] (unexplained [(write 2 [2] [] [:y])] [:x :y]))))
+
+(deftest lists-of-several-revisions
+  (let [un (fn [writes gone-by & absences] (lost/unexplained writes gone-by absences))
+        ws [(write 1 [2 6] [] [:x]) (write 2 [2 6] [] [:y])]]
+    (is (empty? (un ws (constantly nil) [:x 1 4] [:y 1 8])))
+    (is (= [[:y 1 5]] (un ws (constantly nil) [:x 1 4] [:y 1 5])))
+    (testing "one deletion between two lists"
+      (is (empty? (un ws (constantly nil) [:x 1 4] [:x 1 8])))
+      (is (seq (un ws (constantly nil) [:x 1 4] [:x 5 8]))))
+    (testing "a put that was gone soon"
+      (let [ws [(write 1 [2] [:p] [:x]) (write 2 [6] [] [:p])]]
+        (is (empty? (un ws (constantly 7) [:x 1 4])))
+        (is (seq (un ws (constantly 5) [:x 1 4])))))))
+
+(deftest a-search-that-takes-too-long
+  ; Nobody can tell in time that 12 deletions don't fit in 11 revisions.
+  (is (empty? (lost/unexplained (for [i (range 12)] (write i (range 2 13) [] [i]))
+                                (constantly nil)
+                                (for [i (range 12)] [i 1 20])))))
 
 (deftest by-brute-force
   ; Every choice of writes and revisions, against the search.

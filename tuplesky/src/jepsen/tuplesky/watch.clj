@@ -351,107 +351,89 @@
         lists    (for [{{:keys [revision items]} :out} lists]
                    [revision (into {} (for [[m _ r] items] [m r]))])
         deleters (frequencies (for [w unplaced, [m v] (:in w), :when (nil? v)] m))]
-    (memoize
-      (fn [w]
-        (let [before (reduce max 0 (for [[t r] reached, :when (< t (:start w))] r))
-              ; Where a list shows that it didn't happen.
-              ruled  (distinct
-                       (for [[revision held] lists
-                             [m v] (:in w)
-                             :let  [r (cond (held m) (held m)
-                                            ; Another one may have deleted it.
-                                            (and v (not (deleters m)))
-                                            (or (first (last-known changes m revision
-                                                                   (comp nil? second)))
-                                                0))]
-                             :when r]
-                         [r revision]))]
-          (remove (fn [r] (or (<= r before) (some (fn [[a b]] (<= a r b)) ruled))) free))))))
+    (fn [w]
+      (let [before (reduce max 0 (for [[t r] reached, :when (< t (:start w))] r))
+            ; Where a list shows that it didn't happen.
+            ruled  (distinct
+                     (for [[revision held] lists
+                           [m v] (:in w)
+                           :let  [r (cond (held m) (held m)
+                                          ; Another one may have deleted it.
+                                          (and v (not (deleters m)))
+                                          (or (first (last-known changes m revision
+                                                                 (comp nil? second)))
+                                              0))]
+                           :when r]
+                       [r revision]))]
+        (remove (fn [r] (or (<= r before) (some (fn [[a b]] (<= a r b)) ruled))) free)))))
 
-(defn- unexplained
-  "The absences, of lists at one revision, that no unplaced writes explain. If
-  any explain each one but none explain all, it is every one. `groups` have
-  their lists at the revision as :at-once, and an absence is [group member
-  revision], where that is the last one that the member was there at. See
-  jepsen.tuplesky.lost."
-  [groups revision absences]
-  (let [writes     (for [{:keys [id at-once unplaced possible]} groups
-                         :let  [held (for [l at-once] (set (map first (:items (:out l)))))]
-                         :when (seq held)
-                         w     unplaced
-                         :let  [revisions (filter #(<= % revision) (possible w))]
-                         :when (seq revisions)]
-                     {:id        w
-                      :revisions revisions
-                      :deletes   (set (for [[m v] (:in w), :when (nil? v)] [id m]))
-                      :puts      (for [[m v] (:in w)
-                                       :when (and v (not-every? #(% m) held))]
-                                   [id m])})
-        changes    (into {} (map (juxt :id :changes)) groups)
-        deleted    (fn [[id m]]
-                     (first (last-known (changes id) m revision (comp nil? second))))
-        explained? (fn [absences]
-                     (lost/explained? writes deleted (for [[id m r] absences] [[id m] r])))]
-    (or (seq (remove (comp explained? list) absences))
-        (when-not (explained? absences) absences))))
+(defn- with-changes
+  "A group as `placed` returns it, with its known :changes, as {member
+  {revision value}}, :lasting, the last revision where a list has each [member
+  revision], and :held, the members that a list has at each revision."
+  [{:keys [events lists] :as group}]
+  (assoc group
+         :changes (reduce (fn [m [r es]]
+                            (reduce (fn [m [k v]] (update m k (fnil assoc (sorted-map)) r v)) m es))
+                          {}
+                          events)
+         :lasting (reduce (fn [m [k r revision]] (update m [k r] (fnil max 0) revision))
+                          {}
+                          (for [{:keys [out]} lists, [k _ r] (:items out)] [k r (:revision out)]))
+         ; Where lists of one revision differ, :lasting tells.
+         :held    (into (sorted-map)
+                        (for [{:keys [out]} lists]
+                          [(:revision out) (set (map first (:items out)))]))))
+
+(defn- gone-by
+  "The revision of the first list that shows that what an unplaced write put at
+  revision `r` was deleted, if no known write did that."
+  [{:keys [changes held]} m r]
+  (when-let [[by members] (first (subseq held >= r))]
+    (when-not (or (members m)
+                  (some-> (last-known changes m by (comp nil? second)) first (> r)))
+      by)))
 
 (defn list-errors
   "Lists that don't hold each member once, in its newest version at their
   revision, as far as the writes with a known revision say. Members may be
   absent because unplaced writes deleted them, where the history leaves room
-  for that: what the lists of one revision lack, whatever their groups, has to
-  be explained together. The `groups` are the domain's, as `placed` returns
-  them, each with the lists to check as :check. `reached` is what the domain
-  had reached by when."
+  for that: what all the lists lack has to be explained together. See
+  jepsen.tuplesky.lost. The `groups` are the domain's, as `placed` returns
+  them, and `reached` is what the domain had reached by when."
   [groups reached]
-  (let [taken  (into #{} (mapcat (comp keys :events)) groups)
-        groups (for [[id {:keys [events] :as g}] (map-indexed vector groups)
-                     ; Member to its changes, by revision.
-                     :let [changes (reduce (fn [m [r es]]
-                                             (reduce (fn [m [k v]]
-                                                       (update m k (fnil assoc (sorted-map)) r v))
-                                                     m es))
-                                           {}
-                                           events)]]
-                 (assoc g
-                        :id       id
-                        :changes  changes
-                        :possible (possible-revisions g changes taken reached)
-                        ; The last revision where a list has a member's version.
-                        :lasting  (reduce (fn [m [k r revision]]
-                                            (update m [k r] (fnil max 0) revision))
-                                          {}
-                                          (for [{:keys [out]} (:lists g), [k _ r] (:items out)]
-                                            [k r (:revision out)]))))
-        at     (group-by (comp :revision :out :list)
-                         (for [{:keys [id changes lasting check]} groups
-                               l check
-                               :let [{:keys [revision items]} (:out l)
-                                     held (into {} (for [[m v r] items] [m [r v]]))
-                                     due  (for [m (keys changes)
-                                                :let  [[r v] (last-known changes m revision any?)]
-                                                :when r]
-                                            [m r v])]]
-                           {:id id
-                            :list l
-                            :absent (for [[m r v] due, :when (and v (not (held m)))]
-                                      [id m (max r (lasting [m r] 0))])
-                            :bad (concat
-                                   (for [[m n] (frequencies (map first items)), :when (< 1 n)] m)
-                                   (for [[m [r _]] held, :when (< revision r)] m)
-                                   (for [[m r v] due
-                                         :let  [[r' _] (held m)]
-                                         :when (and r' (or (< r' r) (and (nil? v) (= r' r))))]
-                                     m))}))]
-    (for [[revision ls] at
-          :let [here   (group-by :id ls)
-                absent (seq (distinct (mapcat :absent ls)))
-                wrong  (when absent
-                         (set (unexplained (for [{:keys [id] :as g} groups]
-                                             (assoc g :at-once (map :list (here id))))
-                                           revision absent)))]
-          {:keys [list absent bad]} ls
-          :let [bad (concat bad (map second (filter wrong absent)))]
+  (let [taken   (into #{} (mapcat (comp keys :events)) groups)
+        groups  (mapv with-changes groups)
+        checked (for [[id {:keys [changes lasting lists]}] (map-indexed vector groups)
+                      l lists
+                      :let [{:keys [revision items]} (:out l)
+                            held (into {} (for [[m v r] items] [m [r v]]))
+                            due  (for [m (keys changes)
+                                       :let  [[r v] (last-known changes m revision any?)]
+                                       :when r]
+                                   [m r v])]]
+                  {:list   l
+                   :absent (for [[m r v] due, :when (and v (not (held m)))]
+                             [[id m] (max r (lasting [m r] 0)) revision])
+                   :bad    (concat
+                             (for [[m n] (frequencies (map first items)), :when (< 1 n)] m)
+                             (for [[m [r _]] held, :when (< revision r)] m)
+                             (for [[m r v] due
+                                   :let  [[r' _] (held m)]
+                                   :when (and r' (or (< r' r) (and (nil? v) (= r' r))))]
+                               m))})
+        writes  (for [[id g] (map-indexed vector groups)
+                      :let [possible (possible-revisions g (:changes g) taken reached)]
+                      w    (:unplaced g)]
+                  {:id        w
+                   :revisions (possible w)
+                   :deletes   (set (for [[m v] (:in w), :when (nil? v)] [id m]))
+                   :puts      (for [[m v] (:in w), :when v] [id m])})
+        absent  (seq (distinct (mapcat :absent checked)))
+        wrong   (when absent
+                  (set (lost/unexplained writes (fn [[id m] r] (gone-by (groups id) m r)) absent)))]
+    (for [{:keys [list absent bad]} checked
+          :let  [bad (concat bad (map (comp second first) (filter wrong absent)))]
           :when (seq bad)]
       (assoc (brief list) :members (vec (take 10 bad))))))
 
@@ -580,9 +562,7 @@
                              {:stale      (stale ops revision)
                               :mismatched (shared-revisions (vals places))
                               :compacted  (compaction-errors ops)
-                              :bad-list   (list-errors (for [p (vals places)]
-                                                         (assoc p :check (:lists p)))
-                                                       (reached ops))
+                              :bad-list   (list-errors (vals places) (reached ops))
                               :unreached  (for [[at s] finals, :when (= :unreached s)] at)}
                              (for [[k ops] by-group
                                    :let [p (places k)]]

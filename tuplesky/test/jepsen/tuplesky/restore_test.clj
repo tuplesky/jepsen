@@ -182,6 +182,48 @@
     (is (= #{:missing} (lacks [[1 18 9]] (watch 52.5 1 8 9 [[9 [[1 18]]]]))))
     (is (= #{:missing} (lacks [[1 18 9]])))))
 
+(deftest a-deleted-version-that-comes-back
+  ; The old cluster's list shows that the lost write deleted member 2.
+  (let [point {:revision 7, :position 10}
+        found (fn [items & ops]
+                (apply errors attached ended stopped
+                       (write 1 0 [[1 11] [2 12]] 5)
+                       (op 2 2 2.1 :group-write [0 [[1 13] [2 nil]]] :info nil)
+                       (write 3 0 [[1 14]] 7)
+                       (nemesis 5 :backup point)
+                       (nemesis 50 :restore (assoc point :restored true))
+                       (lists 51 0 7 items)
+                       (watch 52 0 7 7 [[7 [[1 14]]]])
+                       (write 60 restore/new-offset [[1 15]] 8)
+                       ops))
+        gone  (lists 4 0 7 [[1 14 7]])]
+    (is (= #{} (found [[1 14 7]] gone)))
+    (is (= #{} (found [[1 14 7] [2 12 5]])))
+    (is (= #{:bad-list} (found [[1 14 7] [2 12 5]] gone)))
+    (testing "but may have been deleted after the backup"
+      (is (= #{} (found [[1 14 7] [2 12 5]] (write 5.1 0 [[1 16]] 9)
+                        (lists 6 0 9 [[1 16 9]])))))))
+
+(deftest lists-of-different-revisions
+  ; Revision 7 alone is free, and each group's list needs it, one at 8 on the
+  ; old cluster and one at 9 on the successor.
+  (let [point {:revision 9, :position 12}
+        found (fn [items]
+                (errors attached ended stopped
+                        (write 1 0 [[1 11] [2 12]] 5)
+                        (write 1.2 1 [[1 13] [2 14]] 6)
+                        (op 2 2 2.1 :group-write [0 [[1 15] [2 nil]]] :info nil)
+                        (op 3 2 2.1 :group-write [1 [[1 16] [2 nil]]] :info nil)
+                        (write 3 0 [[1 17]] 8)
+                        (lists 3.5 0 8 [[1 17 8]])
+                        (write 4 1 [[1 18]] 9)
+                        (nemesis 4.9 :backup point)
+                        (nemesis 50 :restore (assoc point :restored true))
+                        (lists 52 1 9 items)
+                        (write 60 restore/new-offset [[1 19]] 10)))]
+    (is (= #{} (found [[1 18 9] [2 14 6]])))
+    (is (= #{:missing} (found [[1 18 9]])))))
+
 (deftest writes-that-only-the-successor-places
   (let [other (fn [start] (op 2 start (+ start 0.1) :group-write [1 [[1 21]]] :info nil))
         with  (fn [& ops] (apply errors written restored renewed listed ops))]
