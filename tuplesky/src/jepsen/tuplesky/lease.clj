@@ -104,13 +104,27 @@
   [time is]
   (when (seq is) (apply min-key time is)))
 
+(defn attached-by
+  "The first operation to complete that shows the keys were attached, which
+  they stay until the lease ends: an attach, or one that found them all, as
+  after an attach whose own outcome isn't known. Nil without one."
+  [is]
+  (first-by :end (filter (fn [i]
+                           (and (ok? i)
+                                (case (:f i)
+                                  :lease-attach true
+                                  :lease-ttl    (= attached (:keys (:out i)))
+                                  :lease-read   (every? some? (:out i))
+                                  false)))
+                         is)))
+
 (defn endings
   "The operations that show the lease had ended when they completed: a
   revocation; one that found no lease although an earlier one had; and a
-  read that found no key although an earlier attach had completed."
+  read that found no key although they were known to be attached."
   [is]
   (let [found    (first-by :end (filter alive? is))
-        attached (first-by :end (filter #(and (ok? %) (= :lease-attach (:f %))) is))]
+        attached (attached-by is)]
     (filter (fn [i]
               (or (and (ok? i) (= :lease-revoke (:f i)))
                   (and (not-found? i) found (before? found i))
@@ -127,6 +141,24 @@
       :lease-ttl   (:renewals (:out i))
       nil)))
 
+(defn renewal-starts
+  "When each renewal that may have happened was invoked, in order."
+  [is]
+  (vec (sort (map :start (filter #(and (= :lease-renew (:f %)) (not= :fail (:type %))) is)))))
+
+(defn last-renewal
+  "The earliest that the last renewal known to have happened by `time` can
+  have, or nil without one: when the last acknowledged one was invoked, or,
+  where an operation reported n renewals, the nth of the invocations, since
+  the last of any n of them came no earlier."
+  [is time]
+  (let [is     (filter #(<= (:start %) time) is)
+        starts (renewal-starts is)
+        n      (apply max 0 (keep renewal-count is))
+        times  (concat (map :start (filter #(and (ok? %) (= :lease-renew (:f %))) is))
+                       (when (<= 1 n (count starts)) [(starts (dec n))]))]
+    (when (seq times) (apply max times))))
+
 (defn renewal-errors
   "Where the renewals reported don't fit one step for each renewal."
   [is]
@@ -135,8 +167,8 @@
         twice  (for [[n same] (group-by :out (filter ok? renews)), :when (< 1 (count same))]
                  {:renewal n, :ops same})
         ; Walk the reports as they were invoked, keeping the highest count
-        ; that had been reported by then, and how many renewals had been
-        ; asked for by the time each report completed.
+        ; that had been reported by then, which is none at first, and how
+        ; many renewals had been asked for by the time each report completed.
         by-end (vec (sort-by :end said))
         back   (loop [bs (sort-by :start said), n 0, top nil, out []]
                  (if-let [b (first bs)]
@@ -148,11 +180,11 @@
                             out)
                      (let [step (if (= :lease-renew (:f b)) 1 0)]
                        (recur (rest bs) n top
-                              (if (and top (< (renewal-count b) (+ step (renewal-count top))))
+                              (if (< (renewal-count b) (+ step (if top (renewal-count top) 0)))
                                 (conj out {:first top, :then b})
                                 out))))
                    out))
-        starts (vec (sort (map :start (remove #(= :fail (:type %)) renews))))
+        starts (renewal-starts is)
         extra  (loop [is by-end, asked 0, out []]
                  (if-let [i (first is)]
                    (if (and (< asked (count starts)) (<= (starts asked) (:end i)))
@@ -166,12 +198,12 @@
 
 (defn attached-errors
   "Operations that counted another number of keys than the attaches allow:
-  all of them once an attach had completed, all or none while one may have
-  run, and none before that."
+  all of them once the keys were known to be attached, all or none while an
+  attach may have run, and none before that."
   [is]
   (let [attaches (filter #(and (= :lease-attach (:f %)) (not= :fail (:type %))) is)
         asked    (first-by :start attaches)
-        done     (first-by :end (filter :end attaches))]
+        done     (attached-by is)]
     (for [i is
           :let  [n (when (ok? i)
                      (case (:f i)
@@ -211,13 +243,9 @@
         grant   (first (filter #(and (= :lease-grant (:f %)) (not= :fail (:type %))) is))
         revokes (filter #(and (= :lease-revoke (:f %)) (not= :fail (:type %))) is)
         revoked (and end (some #(<= (:start %) (:end end)) revokes))
-        ; Each of these came before the ending, so the TTL ran from no
-        ; earlier than its invocation.
-        anchors (when end
-                  (cons grant (filter #(and (ok? %) (= :lease-renew (:f %))
-                                            (<= (:start %) (:end end)))
-                                      is)))
-        anchor  (when (and end grant) (apply max (map :start anchors)))
+        ; The TTL ran from no earlier than this.
+        anchor  (when (and end grant)
+                  (max (:start grant) (or (last-renewal is (:end end)) 0)))
         after   (when anchor (/ (- (:end end) anchor) 1e9))
         final   (filter :final? is)
         errors  {:resurrected

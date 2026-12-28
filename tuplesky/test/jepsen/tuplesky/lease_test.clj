@@ -58,6 +58,15 @@
     (testing "from the last renewal that is known to have happened"
       (is (= #{} (errors granted attached (op 1 2 2.1 :lease-renew nil :info "timeout")
                          soon final))))
+    (testing "which a later count can show of one that went unanswered"
+      (let [lost  (fn [start] (op 1 start (+ start 0.1) :lease-renew nil :info "timeout"))
+            said  (fn [n] (op 0 4.5 4.6 :lease-ttl nil :ok {:renewals n, :keys 3}))
+            ended (op 0 6 6.1 :lease-ttl nil :fail "lease-not-found")]
+        (is (= #{:early} (errors granted attached (lost 4) (said 1) ended final)))
+        (is (= #{} (errors granted attached (lost 4) (said 0) ended final)))
+        ; One of two happened, and it may have been the first.
+        (is (= #{} (errors granted attached (lost 1) (lost 4) (said 1) ended final)))
+        (is (= #{:early} (errors granted attached (lost 1) (lost 4) (said 2) ended final)))))
     (testing "unless a revocation may have ended it"
       (is (= #{} (errors granted attached renewed
                          (op 2 5 5.5 :lease-revoke nil :info "timeout") soon final)))
@@ -82,6 +91,17 @@
   (is (= #{:renewals} (errors granted attached renewed
                               (op 0 3 3.1 :lease-renew nil :ok 1) expired
                               (op 0 9 9.1 :lease-ttl nil :fail "lease-not-found") final)))
+  (testing "the first one too"
+    (is (= #{:renewals} (errors granted attached
+                                (op 1 2 2.1 :lease-renew nil :ok 0)
+                                (op 0 3 3.1 :lease-ttl nil :ok {:renewals 0, :keys 3})
+                                expired final)))
+    (is (= #{} (errors granted attached
+                       (op 0 1.5 1.6 :lease-ttl nil :ok {:renewals 0, :keys 3})
+                       renewed expired final)))
+    (is (= #{} (errors granted attached
+                       (op 1 2 2.5 :lease-renew nil :ok 2)
+                       (op 2 2.1 2.4 :lease-renew nil :ok 1) expired final))))
   (testing "a retry that counted twice"
     (is (= #{:renewals} (errors granted attached renewed
                                 (op 0 3 3.1 :lease-ttl nil :ok {:renewals 2, :keys 3})
@@ -104,6 +124,20 @@
     (is (= #{:resurrected :revoked-twice :attached}
            (errors granted attached renewed revoked
                    (op 1 4 4.1 :lease-revoke nil :ok 2) final)))))
+
+(deftest keys-once-seen-stay-until-the-end
+  (let [unsure (op 0 1 1.1 :lease-attach [3 7] :info "timeout")
+        three  (op 0 2.2 2.3 :lease-ttl nil :ok {:renewals 1, :keys 3})
+        full   (op 0 2.2 2.3 :lease-read 3 :ok [7 7 7])
+        none   (fn [start] (op 1 start 3.1 :lease-ttl nil :ok {:renewals 1, :keys 0}))
+        empty  (op 1 3 3.1 :lease-read 3 :ok [nil nil nil])]
+    (is (= #{} (errors granted unsure renewed (none 3) expired final)))
+    (is (= #{} (errors granted unsure renewed empty expired final)))
+    (doseq [seen [three full]]
+      (is (= #{:attached} (errors granted unsure renewed seen (none 3) expired final)))
+      (is (= #{} (errors granted unsure renewed seen (none 2.25) expired final)))
+      ; No key of a lease that had them: it ended, within its TTL.
+      (is (= #{:early} (errors granted unsure renewed seen empty expired final))))))
 
 (deftest a-lease-ends-in-the-end
   (is (= #{:outlived} (errors granted attached renewed
