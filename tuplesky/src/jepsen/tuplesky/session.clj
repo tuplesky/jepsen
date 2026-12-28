@@ -11,7 +11,9 @@
 
   :after-revocation  a session's write was acknowledged although it was
                      invoked after a revocation had completed, or its read
-                     was, more than `staleness-secs` after;
+                     was, more than `staleness-secs` after. A session refused
+                     while its credential was good shows that a revocation
+                     whose own outcome isn't known had completed;
   :after-expiry      an operation was acknowledged although its credential
                      had run out when it was invoked;
   :effect            a read found a write that was invoked after either end;
@@ -20,7 +22,9 @@
                      than `uncertainty-secs` left;
   :unwritten         a read found a value that was never written, or whose
                      write had failed or was not yet invoked;
-  :stale             a read missed an acknowledged write that came before it.
+  :stale             a read missed a write that was known to have happened
+                     before it, as its answer or an earlier read says, or
+                     found one that an earlier read had seen replaced.
 
   A credential's end is read from this node's clock, which also dates the
   credentials, and compared with `margin-secs` to spare. A register with no
@@ -69,7 +73,7 @@
   :final? :error}, in the order they were invoked. :value is what a write
   wrote or a read found. :left is how many seconds the credential had when
   the operation began and ended. One that isn't known to have ended, or to
-  have had no effect, has no :end."
+  have had no effect, has no :end, but :seen is when it was given up."
   [history]
   (loop [ops (filter (comp integer? :process) history), at {}, out []]
     (if-let [op (first ops)]
@@ -84,7 +88,7 @@
           (recur (rest ops) at
                  (update out (at (:process op))
                          (fn [o]
-                           (cond-> (assoc o :type (:type op), :error (:error op)
+                           (cond-> (assoc o :type (:type op), :error (:error op), :seen (:time op)
                                             :left (:left op))
                              (not= :info (:type op)) (assoc :end (:time op))
                              (= :ok (:type op))      (assoc :value (if session? (:value v) v))))))))
@@ -111,6 +115,40 @@
 
 (defn- expired? [o] (boolean (some-> (:left o) first (< (- margin-secs)))))
 
+(defn- good?
+  "Whether a credential had so long left when the operation ended that no
+  voter could take it for expired."
+  [o]
+  (boolean (some-> (:left o) second (> (+ uncertainty-secs margin-secs)))))
+
+(defn stale-reads
+  "Reads that missed a write known to have happened before them. A write
+  had happened when it was answered, or when a read had found it. It was
+  replaced by the time that a later read found something else."
+  [writes reads]
+  (let [by-value (into {} (map (juxt :value identity) writes))
+        ; Each write known to have happened, and by when.
+        done     (reduce (fn [m [v end]] (update m v (fnil min end) end))
+                         {}
+                         (concat (for [w writes, :when (ok? w)] [(:value w) (:end w)])
+                                 (for [r reads, :when (by-value (:value r))] [(:value r) (:end r)])))
+        ; When each was first known to have been replaced.
+        replaced (reduce (fn [m [v r]] (update m v (fnil min (:end r)) (:end r)))
+                         {}
+                         (for [[v end] done, r reads
+                               :when (and (not= v (:value r)) (< end (:start r)))]
+                           [v r]))]
+    (for [r reads
+          :let  [v     (:value r)
+                 w     (by-value v)
+                 newer (some (fn [[v' end]]
+                               (when (and (< end (:start r))
+                                          (or (nil? v) (before? w (by-value v'))))
+                                 (by-value v')))
+                             done)]
+          :when (or newer (< (replaced v Long/MAX_VALUE) (:start r)))]
+      {:read r, :missed (or newer :one-that-replaced-it)})))
+
 (defn analyze
   "What the operations of one key show: {:errors {kind [...]}, :ended how,
   :read? whether a final read found the register}. :ended is :revoked or
@@ -120,12 +158,17 @@
         writes     (filter #(= :session-write (:f %)) os)
         reads      (filter #(and (ok? %) (#{:session-read :read} (:f %))) os)
         by-value   (into {} (map (juxt :value identity) writes))
-        acked      (sort-by :end (filter ok? writes))
         revokes    (filter #(and (= :session-revoke (:f %)) (not= :fail (:type %))) os)
         asked      (first-by :start revokes)
-        revoked    (first-by :end (filter ok? revokes))
-        allowed    {:session-write 0, :session-read (+ staleness-secs margin-secs)}
         refusals   (filter refused? in-session)
+        answered   (first-by :end (filter ok? revokes))
+        ; Shown by its answer, or by the first refusal that only it explains.
+        revoked    (first-by :end (concat (filter ok? revokes)
+                                          (for [o refusals
+                                                :when (and asked (:seen o) (good? o)
+                                                           (<= (:start asked) (:seen o)))]
+                                            {:end (:seen o)})))
+        allowed    {:session-write 0, :session-read (+ staleness-secs margin-secs)}
         worked?    (some ok? in-session)
         errors
         {:after-revocation (filter #(and (ok? %) (before? revoked % (allowed (:f %)))) in-session)
@@ -134,8 +177,7 @@
                                  :let  [w (by-value (:value r))]
                                  :when (and w (or (before? revoked w) (expired? w)))]
                              {:read r, :write w})
-         :refused-early    (filter #(and (some-> (:left %) second
-                                                 (> (+ uncertainty-secs margin-secs)))
+         :refused-early    (filter #(and (good? %)
                                          ; One without an :end had none that
                                          ; is known, so any later request to
                                          ; revoke may explain it.
@@ -147,24 +189,17 @@
                                  :when (and v (or (nil? w) (= :fail (:type w))
                                                   (< (:end r) (:start w))))]
                              {:read r, :write w})
-         :stale            (for [r reads
-                                 :let  [v (:value r), w (by-value v)
-                                        newer (some #(when (and (before? % r)
-                                                                (or (nil? v) (before? w %)))
-                                                       %)
-                                                    acked)]
-                                 :when newer]
-                             {:read r, :missed newer})}]
+         :stale            (stale-reads writes reads)}]
     {:errors (into {} (for [[k es] errors, :when (seq es)] [k (vec (take 5 es))]))
      :ended  (cond (not worked?)                      nil
                    (some #(before? revoked %) refusals) :revoked
                    (and (not asked)
                         (some expired? refusals))     :expired)
      ; From a completed revocation to the last answer the session got.
-     :late   (when-let [ends (and revoked
-                                  (seq (keep #(when (and (ok? %) (before? revoked %)) (:start %))
+     :late   (when-let [ends (and answered
+                                  (seq (keep #(when (and (ok? %) (before? answered %)) (:start %))
                                              in-session)))]
-               (/ (- (apply max ends) (:end revoked)) 1e9))
+               (/ (- (apply max ends) (:end answered)) 1e9))
      :read?  (boolean (some #(and (:final? %) (= :read (:f %))) reads))}))
 
 (defn session-checker

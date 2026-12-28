@@ -68,7 +68,19 @@
   (testing "a revocation that may not have happened"
     (is (= #{} (errors written (op 1 1 9 10 :session-revoke nil :info)
                        (op 1 0 11 11.1 :session-write 2 :ok {:left 100})
-                       (op 1 0 12 12.1 :session-write 4 :info refused))))))
+                       (op 1 0 12 12.1 :session-write 4 :info refused)))))
+  (testing "one that a refusal shows had happened"
+    (let [unsure (op 1 1 9 10 :session-revoke nil :info)
+          told   (fn [left] (op 1 0 12 12.1 :session-write 4 :info (assoc refused :left left)))]
+      (is (= #{:after-revocation}
+             (errors written unsure (told 100) (op 1 1 13 13.1 :session-write 5 :ok {:left 99}))))
+      (is (= #{} (errors written unsure (told 100) (op 1 1 13 13.1 :session-read 1 :ok {:left 99}))))
+      (is (= #{:effect} (errors written unsure (told 100)
+                                (op 1 1 13 13.1 :session-write 5 :info {:left 99, :error "timeout"})
+                                (op 1 1 20 20.1 :read 5 :ok))))
+      ; A voter may have taken this one for expired.
+      (is (= #{} (errors written unsure (told 5)
+                         (op 1 1 13 13.1 :session-write 5 :ok {:left 4})))))))
 
 (deftest work-after-an-expiry
   (is (= #{:after-expiry} (errors (op 1 0 1 1.1 :session-read nil :ok {:left -1.5}))))
@@ -112,6 +124,17 @@
     (is (= #{:stale} (errors written (op 1 1 2 2.1 :read nil :ok))))
     (is (= #{:stale} (errors written (op 1 0 2 2.1 :session-write 2 :ok {:left 100})
                              (op 1 1 3 3.1 :read 1 :ok)))))
+  (testing "a write that got no answer, which an earlier read had found"
+    (let [unsure (op 1 0 2 2.1 :session-write 2 :info {:left 100, :error "timeout"})]
+      (is (= #{} (errors written unsure (op 1 1 3 3.1 :read 1 :ok) (op 1 1 4 4.1 :read 2 :ok))))
+      (is (= #{:stale} (errors written unsure (op 1 1 3 3.1 :read 2 :ok)
+                               (op 1 1 4 4.1 :read 1 :ok))))
+      (is (= #{:stale} (errors unsure (op 1 1 3 3.1 :read 2 :ok) (op 1 1 4 4.1 :read nil :ok))))))
+  (testing "a value that comes back"
+    (let [beside (op 1 0 1.05 2 :session-write 2 :ok {:left 100})]
+      (is (= #{} (errors written beside (op 1 1 3 3.1 :read 1 :ok) (op 1 1 4 4.1 :read 1 :ok))))
+      (is (= #{:stale} (errors written beside (op 1 1 3 3.1 :read 1 :ok)
+                               (op 1 1 4 4.1 :read 2 :ok) (op 1 1 5 5.1 :read 1 :ok))))))
   (testing "writes that overlap may go either way"
     (is (= #{} (errors written (op 1 0 1.05 2 :session-write 2 :ok {:left 100})
                        (op 1 1 3 3.1 :read 1 :ok))))))

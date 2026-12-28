@@ -45,6 +45,8 @@
 ; Member 5 wasn't there to delete.
 (def b3 [3 [[2 13] [0 nil]]])
 (def final (watch 60 62 1 3 [b1 b2 b3] nil {:final? true}))
+; For a history with changes after those.
+(def on (watch 63 64 10 10 [] nil {:final? true}))
 
 (deftest a-gap-free-watch
   (let [r (check w1 w2 w3 (watch 1.5 4 1 3 [b1 b2 b3])
@@ -67,13 +69,13 @@
   (testing "gives part of a write"
     (is (contains? (errors w1 w2 w3 (watch 4 5 1 1 [[1 [[0 10]]]]) final) :mismatched)))
   (testing "gives an event nobody wrote"
-    (is (= #{:unwritten} (errors w1 w2 w3 (watch 4 5 4 4 [[4 [[0 99]]]]) final))))
+    (is (= #{:unwritten} (errors w1 w2 w3 (watch 4 5 4 4 [[4 [[0 99]]]]) final on))))
   (testing "gives a deletion the write didn't have"
     (is (contains? (errors w1 w2 (watch 4 5 1 2 [[1 [[0 10] [1 11] [7 nil]]] b2]) final)
                    :unwritten)))
   (testing "gives a failed write"
     (is (= #{:unwritten}
-           (errors w1 w2 w3 (write 4 nil [[0 14]] :fail) (watch 5 6 4 4 [[4 [[0 14]]]]) final))))
+           (errors w1 w2 w3 (write 4 nil [[0 14]] :fail) (watch 5 6 4 4 [[4 [[0 14]]]]) final on))))
   (testing "gives a write twice"
     (is (contains? (errors w1 w2 w3 (watch 4 5 1 4 [b1 b2 b3 [4 [[1 12]]]]) final) :twice)))
   (testing "goes back"
@@ -87,12 +89,30 @@
     (is (= #{:compacted}
            (errors w1 w2 w3 (compact 4 2) (watch 5 6 2 1 [] "compacted") final)))))
 
+(deftest deletions-and-their-events
+  (let [gone  (write 4 4 [[3 14] [1 nil]])
+        b4    [4 [[3 14] [1 nil]]]
+        final #(watch 60 62 1 4 [b1 b2 b3 %] nil {:final? true})]
+    (is (= #{} (errors w1 w2 w3 gone (final b4))))
+    (testing "of a member that was there and has no event"
+      (is (= #{:deletions} (errors w1 w2 w3 gone (final [4 [[3 14]]])))))
+    (testing "of one that was deleted before and has one"
+      (is (= #{:deletions} (errors w1 w2 w3 (write 4 4 [[3 14] [0 nil]])
+                                   (final [4 [[3 14] [0 nil]]])))))
+    (testing "of one that an unseen write may have deleted"
+      (let [unseen (write 2.5 nil [[6 15] [1 nil]] :info)
+            seen   (fn [through] [(watch 5 6 1 through [b1 b2])
+                                  (watch 60 62 5 5 [[5 [[3 14]]]] nil {:final? true})])
+            gone   (write 4 5 [[3 14] [1 nil]])]
+        (is (= #{} (apply errors w1 w2 unseen gone (seen 3))))
+        (is (= #{:deletions} (apply errors w1 w2 unseen gone (seen 4))))))))
+
 (deftest a-write-of-unknown-outcome
   (let [w4 (write 4 nil [[0 14]] :info)]
     (testing "may be seen, and then every watch must give it"
-      (is (= #{} (errors w1 w2 w3 w4 (watch 5 6 4 4 [[4 [[0 14]]]]) final)))
+      (is (= #{} (errors w1 w2 w3 w4 (watch 5 6 4 4 [[4 [[0 14]]]]) final on)))
       (is (= #{:missed} (errors w1 w2 w3 w4 (watch 5 6 4 4 [[4 [[0 14]]]])
-                                (watch 7 8 4 4 []) final))))
+                                (watch 7 8 4 4 []) final on))))
     (testing "may never be"
       (is (= #{} (errors w1 w2 w3 w4 (watch 5 6 4 4 []) final))))))
 
@@ -107,13 +127,13 @@
     (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[2 13 3]]) final))))
   (testing "a list without a member that a write of unknown outcome deleted"
     (let [gone (write 4 nil [[4 14] [1 nil]] :info)]
-      (is (= #{} (errors w1 w2 w3 gone (listing 5 4 [[2 13 3] [4 14 4]]) final)))
+      (is (= #{} (errors w1 w2 w3 gone (listing 5 4 [[2 13 3] [4 14 4]]) final on)))
       (is (= #{} (errors w1 w2 w3 gone (listing 5 5 [[2 13 3]]) final)))
       (testing "but not before it was asked for"
         (is (= #{:bad-list} (errors w1 w2 w3 gone (listing 3.5 3 [[2 13 3]]) final))))
       (testing "nor when it left the member"
         (is (= #{:bad-list} (errors w1 w2 w3 gone
-                                    (listing 5 4 [[1 12 2] [2 13 3] [4 14 4]]) final))))))
+                                    (listing 5 4 [[1 12 2] [2 13 3] [4 14 4]]) final on))))))
   (testing "a list beside a write"
     (is (= #{} (errors w1 w2 w3 (listing 2.95 2 [[0 10 1] [1 12 2]]) final))))
   (testing "a write below a revision already answered"
@@ -125,6 +145,11 @@
 (deftest the-final-watches
   (testing "that stay behind"
     (is (= #{:unreached} (errors w1 w2 w3 (watch 60 62 1 2 [b1 b2] nil {:final? true})))))
+  (testing "that miss a write that got no answer, which a watch had shown"
+    (let [w4 (write 4 nil [[0 14]] :info), b4 [4 [[0 14]]]]
+      (is (= #{:unreached} (errors w1 w2 w3 w4 (watch 5 6 4 4 [b4]) final)))
+      ; Or only showed later, so it may have come after the final watch.
+      (is (= #{} (errors w1 w2 w3 w4 final (watch 63 64 4 4 [b4] nil {:final? true}))))))
   (testing "that the voter ends where they start"
     (is (= #{:unreached} (errors w1 w2 w3 (watch 60 61 1 0 [] "sourcelost" {:final? true})))))
   (testing "that get there in steps"

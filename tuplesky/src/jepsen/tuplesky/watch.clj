@@ -17,6 +17,8 @@
   :unwritten    each batch is one whole write, which had been invoked and
                 did not fail (a deletion of a key that wasn't there has no
                 event);
+  :deletions    a write's deletion of a key that was there has its event,
+                and one of a key that wasn't has none;
   :twice        no write has two revisions;
   :mismatched   a revision has the same events for every watch and list, and
                 for the write that was answered with it;
@@ -30,7 +32,8 @@
                 its start had been asked for;
   :violation    a watch's messages keep to the protocol;
   :unreached    after the last fault, each voter's watch of each group
-                reaches the group's last write.
+                reaches the last change of the group that anything had shown
+                by then.
 
   A watch from below a completed compaction may still be served, since a
   voter answers from what it has applied; it then has to be complete like
@@ -199,6 +202,38 @@
          (set/subset? puts events')
          (set/subset? (set/difference events' puts) deletes))))
 
+(defn- covered?
+  "Whether these ranges of revisions, as [from through], together hold every
+  one from `a` to `b`."
+  [ranges a b]
+  (loop [a a, ranges (sort ranges)]
+    (cond (< b a) true
+          (or (empty? ranges) (< a (ffirst ranges))) false
+          :else (recur (max a (inc (second (first ranges)))) (rest ranges)))))
+
+(defn deletion-errors
+  "Batches whose deletions don't fit what was there. Whether a member was
+  there is known when its last change is, and watches cover every revision
+  since: an unseen write may have changed it otherwise. `events` are the
+  group's known changes, by revision, and `at` its writes."
+  [events at watches]
+  (let [ranges  (for [{{:keys [from through]} :out} watches, :when (<= from through)]
+                  [from through])
+        watched (set (mapcat #(map first (:batches (:out %))) watches))]
+    (loop [rs (sort (keys events)), was {}, out []]
+      (if-let [r (first rs)]
+        (let [es (events r)
+              bad (when (watched r)
+                    (for [[m v] (:in (at r))
+                          :when (nil? v)
+                          :let  [[r' v'] (was m)
+                                 event?  (boolean (some #{[m nil]} es))]
+                          :when (and r' (not= event? (some? v'))
+                                     (covered? ranges (inc r') (dec r)))]
+                      {:revision r, :member m, :before [r' v'], :event event?}))]
+          (recur (rest rs) (reduce (fn [was [m v]] (assoc was m [r v])) was es) (into out bad)))
+        out))))
+
 (defn placed
   "What the group's history says of each revision, and where the writes
   went: {:events {revision events}, :revision {write revision}, :unplaced
@@ -246,8 +281,9 @@
                          (for [[r w] answered] [w r])
                          (for [[_ v r _] items, :let [w (by-value v)], :when w] [w r]))
         by-write (reduce (fn [m [w r]] (update m w (fnil conj #{}) r)) {} places)
-        at       (reduce (fn [m [w r]] (update m r (fnil conj #{}) w)) {} places)]
-    {:events   (merge (into {} (for [[w r] places] [r (vec (:in w))])) events)
+        at       (reduce (fn [m [w r]] (update m r (fnil conj #{}) w)) {} places)
+        changes  (merge (into {} (for [[w r] places] [r (vec (:in w))])) events)]
+    {:events   changes
      :unplaced (remove #(or (= :fail (:type %)) (by-write %))
                        (filter #(= :group-write (:f %)) ops))
      :revision (into {} (for [[w rs] by-write] [w (apply min rs)]))
@@ -255,6 +291,9 @@
      :errors   {:mismatched (concat mismatched wrong
                                     (for [[r ws] at, :when (next ws)]
                                       {:revision r, :writes ws}))
+                :deletions  (deletion-errors
+                              changes (comp first at)
+                              (filter #(and (ok? %) (= :group-watch (:f %))) ops))
                 :unwritten  (concat unwritten alien)
                 :twice      (for [[w rs] by-write, :when (next rs)]
                               {:write w, :revisions rs})}}))
@@ -353,13 +392,26 @@
                           compactions)]
       (brief o))))
 
+(defn last-change
+  "The group's highest revision with a change that an operation completed
+  before `time` showed: a write's answer, a list or a watch."
+  [ops time]
+  (->> (for [o ops, :when (and (ok? o) (< (:end o) time))]
+         (concat (case (:f o)
+                   :group-write [(:out o)]
+                   :group-watch (map first (:batches (:out o)))
+                   nil)
+                 (for [l (lists [o]), [_ _ r] (:items (:out l))] r)))
+       (apply concat)
+       (reduce max 0)))
+
 (defn final-state
-  "How a voter's final watches of a group ended up: :reached the last write,
+  "How a voter's final watches of a group ended up: :reached its last change,
   :unreached when none did although one was open for its whole time, or was
   ended by the voter without getting anywhere, or :unknown."
-  [last-write watches]
+  [last-change watches]
   (let [outs (map :out (filter ok? watches))]
-    (cond (some #(<= last-write (:through %)) outs) :reached
+    (cond (some #(<= last-change (:through %)) outs) :reached
           (some (fn [{:keys [from through closed]}]
                   (or (nil? closed)
                       (and (< through from) (not (#{"lost" "compacted"} closed)))))
@@ -380,11 +432,12 @@
             finals    (into {}
                             (for [[k ops] by-group
                                   :when (not (transfer/late-key? k))
-                                  :let [last-write (apply max 0 (for [w ops, :when (and (ok? w) (= :group-write (:f w)))]
-                                                                  (:out w)))
-                                        final      (group-by :node (filter #(and (:final? %) (= :group-watch (:f %))) ops))]
+                                  :let [final  (filter #(and (:final? %) (= :group-watch (:f %))) ops)
+                                        before (reduce min Long/MAX_VALUE (map :start final))
+                                        change (last-change ops before)
+                                        final  (group-by :node final)]
                                   node (:nodes test)]
-                              [[node k] (final-state last-write (final node))]))
+                              [[node k] (final-state change (final node))]))
             errors    (apply merge-with concat
                              {:stale      (stale ops revision)
                               :compacted  (compaction-errors ops)
