@@ -251,7 +251,7 @@
         (reduce (fn [[seen bad] [r events o]]
                   (let [events (vec events), had (seen r)]
                     (cond (nil? had)      [(assoc seen r events) bad]
-                          (= (set had) (set events)) [seen bad]
+                          (= (frequencies had) (frequencies events)) [seen bad]
                           :else [seen (conj bad {:revision r, :events had, :then events
                                                  :op (brief o)})])))
                 [{} []]
@@ -324,8 +324,8 @@
       watches)))
 
 (defn list-errors
-  "Lists that don't hold each member's newest version at their revision, as
-  far as the writes with a known revision say. A member may be absent because
+  "Lists that don't hold each member once, in its newest version at their
+  revision, as far as the writes with a known revision say. A member may be absent because
   an unplaced write deleted it."
   [{:keys [events unplaced]} ls]
   (let [; Member to its changes, by revision.
@@ -342,6 +342,7 @@
           :let [{:keys [revision items]} (:out l)
                 held (into {} (for [[m v r] items] [m [r v]]))
                 bad  (concat
+                       (for [[m n] (frequencies (map first items)), :when (< 1 n)] m)
                        (for [[m [r _]] held, :when (< revision r)] m)
                        (for [[m cs] changes
                              :let  [[r v]  (first (rsubseq cs <= revision))

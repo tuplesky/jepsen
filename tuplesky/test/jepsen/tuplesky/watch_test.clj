@@ -73,6 +73,12 @@
   (testing "gives a deletion the write didn't have"
     (is (contains? (errors w1 w2 (watch 4 5 1 2 [[1 [[0 10] [1 11] [7 nil]]] b2]) final)
                    :unwritten)))
+  (testing "gives an event twice, whichever watch does"
+    (let [twice [1 [[0 10] [1 11] [0 10]]]]
+      (doseq [[a b] [[b1 twice] [twice b1]]]
+        (is (contains? (errors w1 (compact 2 1) (watch 3 4 1 1 [a])
+                               (watch 60 62 1 1 [b] nil {:final? true}))
+                       :mismatched)))))
   (testing "gives a failed write"
     (is (= #{:unwritten}
            (errors w1 w2 w3 (write 4 nil [[0 14]] :fail) (watch 5 6 4 4 [[4 [[0 14]]]]) final on))))
@@ -136,6 +142,8 @@
     (is (= #{:stale} (errors w1 w2 w3 (listing 5 2 [[0 10 1] [1 12 2]]) final))))
   (testing "a list with an old version"
     (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[1 11 1] [2 13 3]]) final))))
+  (testing "a list with a member twice"
+    (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[1 12 2] [1 12 2] [2 13 3]]) final))))
   (testing "a list with a deleted member"
     (is (= #{:bad-list} (errors w1 w2 w3 (listing 5 3 [[0 10 1] [1 12 2] [2 13 3]]) final))))
   (testing "a list without a member"
