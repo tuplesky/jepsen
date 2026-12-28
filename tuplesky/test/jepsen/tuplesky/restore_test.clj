@@ -105,25 +105,49 @@
                                (watch 52 0 5 6 [[5 [[1 11] [2 12]]]]))))))
 
 (defn lost-delete
-  "A write whose answer was lost, which may have deleted member 2."
-  [start]
-  (op 2 start (+ start 0.1) :group-write [0 [[1 15] [2 nil]]] :info nil))
+  "A write whose answer was lost, which puts `member` and may have deleted
+  member `gone`."
+  [start member gone]
+  (op 2 start (+ start 0.1) :group-write [0 [[member (+ 50 member)] [gone nil]]] :info nil))
 
 (deftest a-delete-that-may-have-been-in-the-backup
-  (let [lacks (fn [& ops] (apply errors restored renewed (lists 51 0 6 [[3 13 6]]) ops))]
-    (testing "one that ran beside it"
-      (is (= #{} (lacks written (lost-delete 2.05)))))
-    (testing "one asked for after the old cluster was past the recovery point"
-      (is (= #{:missing} (lacks written (lost-delete 4)))))
-    (testing "one asked for after a write's answer at the recovery point"
-      (is (= #{:missing} (lacks written (lost-delete 2.5)))))
-    (testing "one asked for after the backup, which alone shows the revision"
-      (let [unseen (concat attached
-                           (write 1 0 [[1 11] [2 12]] 5)
-                           (op 0 2 40 :group-write [0 [[1 nil] [3 13]]] :info nil)
-                           (nemesis 2.9 :backup {:revision 6, :position 9}))]
-        (is (= #{} (lacks unseen (lost-delete 2.8))))
-        (is (= #{:missing} (lacks unseen (lost-delete 3))))))))
+  ; The backup is of revision 8, and 6 and 7 are unknown. The lists lack
+  ; member 2.
+  (let [gap   (concat attached
+                      (write 1 0 [[1 11] [2 12] [5 10]] 5)
+                      (write 2.5 0 [[3 13] [1 nil]] 8)
+                      (nemesis 2.9 :backup {:revision 8, :position 9})
+                      (write 3 0 [[4 14]] 9))
+        lost  (lost-delete 2 1 2)
+        lacks (fn [& ops]
+                (apply errors gap
+                       (nemesis 50 :restore {:revision 8, :position 9, :restored true})
+                       (lists 51 0 8 [[3 13 8] [5 10 5]])
+                       (write 60 restore/new-offset [[1 20]] 9) ops))]
+    (is (= #{} (lacks lost)))
+    (testing "nothing deleted it"
+      (is (= #{:missing} (lacks))))
+    (testing "asked for after the backup"
+      (is (= #{:missing} (lacks (lost-delete 3 1 2)))))
+    (testing "asked for when one revision was left, or none"
+      (is (= #{} (lacks (lists 1.5 1 6 []) lost)))
+      (is (= #{:missing} (lacks (lists 1.5 1 7 []) lost))))
+    (testing "another group's writes have one of the revisions, or both"
+      (is (= #{} (lacks lost (write 2 1 [[1 21]] 6) (lists 52 1 8 [[1 21 6]]))))
+      (is (= #{:missing} (lacks lost (write 2 1 [[1 21]] 6) (write 2.2 1 [[2 22]] 7)
+                                (lists 52 1 8 [[1 21 6] [2 22 7]])))))
+    (testing "a replay covers one of the revisions, or both"
+      (is (= #{} (lacks lost (watch 52 0 5 6 [[5 [[1 11] [2 12] [5 10]]]]))))
+      (is (= #{:missing} (lacks lost (watch 52 0 5 7 [[5 [[1 11] [2 12] [5 10]]]])))))
+    (testing "its put was replaced"
+      (is (= #{} (lacks (lost-delete 2 3 2))))
+      (is (= #{} (lacks (lost-delete 2 6 2) (lost-delete 2.1 3 6)))))
+    (testing "its put isn't there, though nothing replaced it"
+      (is (= #{:missing} (lacks (lost-delete 2 6 2))))
+      (is (= #{:missing} (lacks (lost-delete 2 5 2))))))
+  (testing "every revision in the backup is known, and replayed"
+    (is (= #{:missing} (errors written (lost-delete 2.05 1 2) restored
+                               (lists 51 0 6 [[3 13 6]]) replayed ended renewed stopped)))))
 
 (deftest writes-that-only-the-successor-places
   (let [other (fn [start] (op 2 start (+ start 0.1) :group-write [1 [[1 21]]] :info nil))

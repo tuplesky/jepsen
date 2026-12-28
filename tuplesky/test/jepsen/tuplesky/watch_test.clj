@@ -151,7 +151,15 @@
   (testing "a list without a member that a write of unknown outcome deleted"
     (let [gone (write 4 nil [[4 14] [1 nil]] :info)]
       (is (= #{} (errors w1 w2 w3 gone (listing 5 4 [[2 13 3] [4 14 4]]) final on)))
-      (is (= #{} (errors w1 w2 w3 gone (listing 5 5 [[2 13 3]]) final)))
+      ; Its put was deleted in turn.
+      (is (= #{} (errors w1 w2 w3 gone (write 4.5 5 [[6 15] [4 nil]])
+                         (listing 5 5 [[2 13 3] [6 15 5]]) final on)))
+      (testing "but not without its put"
+        (is (= #{:bad-list} (errors w1 w2 w3 gone (listing 5 5 [[2 13 3]]) final))))
+      (testing "nor at a revision where a watch saw nothing"
+        (is (= #{:bad-list} (errors w1 w2 w3 gone (write 4.5 5 [[6 15] [4 nil]])
+                                    (listing 5 5 [[2 13 3] [6 15 5]]) final
+                                    (watch 63 64 4 5 [[5 [[6 15]]]] nil {:final? true})))))
       (testing "but not before it was asked for"
         (is (= #{:bad-list} (errors w1 w2 w3 gone (listing 3.5 3 [[2 13 3]]) final))))
       (testing "nor when it left the member"
