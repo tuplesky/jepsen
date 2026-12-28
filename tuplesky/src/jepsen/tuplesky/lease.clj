@@ -279,15 +279,21 @@
 (defn look   [_ _] {:type :invoke, :f :lease-read, :value attached})
 
 (defn lease-generator
-  "One lease's operations: the grant, 5 to 20 seconds of use, for one lease
-  in three a revocation, then reads until its TTL has passed twice over with
-  time to spare, so a failover that arms it again is mostly seen to its end."
+  "One lease's operations: the grant, some use, for every other lease a
+  revocation, then reads until its TTL has passed twice over with time to
+  spare, so a failover that arms it again is mostly seen to its end.
+
+  A lease that is to be revoked has one of the longer TTLs and is used for
+  no longer than that, since a revocation of one that already ran out shows
+  nothing. The others are used for 5 to 20 seconds."
   []
-  (let [secs (rand/nth ttls)]
+  (let [revoked? (zero? (rand/long 2))
+        secs     (rand/nth (if revoked? (rest ttls) ttls))]
     (gen/phases
       (gen/once (grant secs))
-      (gen/time-limit (+ 5 (rand/long 16)) (gen/mix [attach renew ttl look]))
-      (when (zero? (rand/long 3)) (gen/once revoke))
+      (gen/time-limit (if revoked? (+ 1 (rand/long secs)) (+ 5 (rand/long 16)))
+                      (gen/mix [attach renew ttl look]))
+      (when revoked? (gen/once revoke))
       (gen/time-limit (+ 10 (* 2 secs)) (gen/mix [ttl look])))))
 
 (defn final-reads
