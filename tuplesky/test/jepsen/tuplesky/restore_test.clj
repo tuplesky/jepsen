@@ -1,7 +1,8 @@
 (ns jepsen.tuplesky.restore-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
-            [jepsen.tuplesky.restore :as restore]))
+            [jepsen.tuplesky [lost :as lost]
+                             [restore :as restore]]))
 
 (defn op
   "An operation by `process`, from `start` to `end` seconds, on the old
@@ -223,6 +224,36 @@
                         (write 60 restore/new-offset [[1 19]] 10)))]
     (is (= #{} (found [[1 18 9] [2 14 6]])))
     (is (= #{:missing} (found [[1 18 9]])))))
+
+(deftest more-deletes-than-revisions
+  ; Nine lost writes each delete an odd member, and only 7 to 14 are free.
+  (let [point {:revision 23, :position 30}
+        evens (range 0 18 2)
+        found (fn [left & ops]
+                (apply check attached ended stopped
+                       (write 1 0 (for [m (range 16)] [m (+ 100 m)]) 5)
+                       (write 1.2 0 [[16 116] [17 117]] 6)
+                       (nemesis 5 :backup point)
+                       (nemesis 50 :restore (assoc point :restored true))
+                       (lists 51 0 23 (concat left (for [m evens] [m (+ 200 m) (+ 15 (/ m 2))])))
+                       (watch 52 0 15 23 (for [m evens] [(+ 15 (/ m 2)) [[m (+ 200 m)]]]))
+                       (write 60 restore/new-offset [[1 20]] 24)
+                       (concat
+                         (for [m evens]
+                           (op (+ 10 m) 2 2.1 :group-write
+                               [0 [[m (+ 300 m)] [(inc m) nil]]] :info nil))
+                         (for [m evens]
+                           (write (+ 3 (/ m 20)) 0 [[m (+ 200 m)]] (+ 15 (/ m 2))))
+                         ops)))
+        found (fn [steps & args]
+                (binding [lost/*max-steps* steps]
+                  ((juxt :valid? (comp set keys :failures) :undecided) (apply found args))))]
+    (is (= [true #{} 0] (found 1000 [[1 101 5]])))
+    (is (= [:unknown #{} 1] (found 1000 [])))
+    (is (= [false #{:missing} 0] (found 200000 [])))
+    (testing "beside something that is wrong for sure"
+      (is (= [false #{:lease} 1]
+             (found 1000 [] (lease-ttl 55 :ok [restore/lease-key {:renewals 0, :keys 3}])))))))
 
 (deftest writes-that-only-the-successor-places
   (let [other (fn [start] (op 2 start (+ start 0.1) :group-write [1 [[1 21]]] :info nil))

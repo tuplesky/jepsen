@@ -9,9 +9,12 @@
   "What the writes don't explain of a list at revision 9 without these members,
   all there at revision 1. `deleted` has members' known deletions."
   [writes members & [deleted]]
-  (lost/unexplained writes
-                    (fn [m r] (when-not (< r (get deleted m 0)) 9))
-                    (for [m members] [m 1 9])))
+  (let [{:keys [wrong undecided?]}
+        (lost/unexplained writes
+                          (fn [m r] (when-not (< r (get deleted m 0)) 9))
+                          (for [m members] [m 1 9]))]
+    (assert (not undecided?))
+    wrong))
 
 (def explained? (comp empty? unexplained))
 
@@ -58,7 +61,8 @@
   (is (= [[:x 1 9]] (unexplained [(write 2 [2] [] [:y])] [:x :y]))))
 
 (deftest lists-of-several-revisions
-  (let [un (fn [writes gone-by & absences] (lost/unexplained writes gone-by absences))
+  (let [un (fn [writes gone-by & absences]
+             (:wrong (lost/unexplained writes gone-by absences)))
         ws [(write 1 [2 6] [] [:x]) (write 2 [2 6] [] [:y])]]
     (is (empty? (un ws (constantly nil) [:x 1 4] [:y 1 8])))
     (is (= [[:y 1 5]] (un ws (constantly nil) [:x 1 4] [:y 1 5])))
@@ -71,10 +75,24 @@
         (is (seq (un ws (constantly 5) [:x 1 4])))))))
 
 (deftest a-search-that-takes-too-long
-  ; Nobody can tell in time that 12 deletions don't fit in 11 revisions.
-  (is (empty? (lost/unexplained (for [i (range 12)] (write i (range 2 13) [] [i]))
-                                (constantly nil)
-                                (for [i (range 12)] [i 1 20])))))
+  (let [; Deletions of as many members, and the revisions that there are.
+        found (fn [steps deletions revisions & more]
+                (binding [lost/*max-steps* steps]
+                  (lost/unexplained (for [i (range deletions)]
+                                      (write i (range 2 (+ 2 revisions)) [] [i]))
+                                    (constantly nil)
+                                    (concat more (for [i (range deletions)] [i 1 20])))))]
+    (is (= {:wrong []} (found 100 5 5)))
+    (testing "to tell that something is wrong"
+      (is (= {:wrong [[3 1 20]]} (found 1000 4 3)))
+      (is (= {:wrong [], :undecided? true} (found 10 5 4)))
+      (is (= {:wrong [], :undecided? true} (found 20000 12 11))))
+    (testing "but not to find something else that is"
+      (is (= {:wrong [[:x 1 20]]} (found 10 5 4 [:x 1 20]))))
+    (testing "to tell what is wrong"
+      ; The first search fits in the limit, the ones for each member don't.
+      (is (every? #(or (seq (:wrong %)) (:undecided? %))
+                  (for [steps (range 1 100)] (found steps 4 3)))))))
 
 (deftest by-brute-force
   ; Every choice of writes and revisions, against the search.

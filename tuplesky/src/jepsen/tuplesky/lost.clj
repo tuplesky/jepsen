@@ -12,9 +12,9 @@
   that it deletes, and :puts, the members that it puts}. An absence is [member
   after by]: it was there last at revision `after`, and gone at `by`.")
 
-(def max-steps
-  "How long one search may go on. Lost writes that one can't rule out by then
-  count as an explanation."
+(def ^:dynamic *max-steps*
+  "How many steps the search for an explanation may take, and the one for what
+  to blame. What isn't found by then is undecided."
   20000)
 
 (defn- options
@@ -29,44 +29,53 @@
           [w r]))))
 
 (defn- solve
-  "Whether the absences can all be explained beside `at`. Takes the one with
-  the fewest explanations first."
+  "Whether the absences can all be explained beside `at`: true, false, or
+  :undecided when the steps ran out first. Takes the one with the fewest
+  explanations first."
   [{:keys [deleters gone-by steps] :as given} at absences]
   (let [used (set (vals at))
         left (for [a absences, :let [os (options deleters at used a)], :when (not (true? os))]
                [a os])]
     (cond (empty? left)                         true
           (some (comp empty? second) left)      false
-          (< max-steps (vswap! steps inc))      true
+          (< *max-steps* (vswap! steps inc))    :undecided
           :else
           (let [[_ os] (apply min-key (comp count second) left)
                 absences (map first left)]
-            (boolean
-              (some (fn [[{:keys [id puts]} r]]
-                      (solve given
-                             (assoc at id r)
-                             (concat (for [m puts, :let [by (gone-by m r)], :when by] [m r by])
-                                     absences)))
-                    os))))))
+            (reduce (fn [result [{:keys [id puts]} r]]
+                      (let [more (for [m puts, :let [by (gone-by m r)], :when by] [m r by])
+                            then (solve given (assoc at id r) (concat more absences))]
+                        (cond (true? then) (reduced true)
+                              then         :undecided
+                              :else        result)))
+                    false
+                    os)))))
 
 (defn unexplained
-  "The absences that the writes can't explain beside the others. `gone-by` is a
-  function of a member and a revision: if a put there has to have been deleted
-  by an unknown write since, the revision where it was gone, or nil."
+  "The absences that the writes can't explain beside the others, as {:wrong
+  absences}, with :undecided? if there are none but the search ended too early
+  to say so. `gone-by` is a function of a member and a revision: if a put there
+  has to have been deleted by an unknown write since, the revision where it was
+  gone, or nil."
   [writes gone-by absences]
-  (let [deleters   (reduce (fn [m [k w]] (update m k conj w))
-                           {}
-                           (for [w writes, m (:deletes w)] [m w]))
-        explained? (fn [absences]
-                     (solve {:deleters deleters, :gone-by gone-by, :steps (volatile! 0)}
-                            {}
-                            absences))
-        absences   (sort-by last absences)]
-    (when-not (explained? absences)
+  (let [deleters (reduce (fn [m [k w]] (update m k conj w))
+                         {}
+                         (for [w writes, m (:deletes w)] [m w]))
+        search   (fn [] {:deleters deleters, :gone-by gone-by, :steps (volatile! 0)})
+        absences (sort-by last absences)
+        together (solve (search) {} absences)]
+    (if (true? together)
+      {:wrong []}
       ; Blame each that can't be added to those before it.
-      (second (reduce (fn [[kept bad] a]
-                        (if (explained? (conj kept a))
-                          [(conj kept a) bad]
-                          [kept (conj bad a)]))
-                      [[] []]
-                      absences)))))
+      (let [given (search)
+            wrong (second (reduce (fn [[kept wrong] a]
+                                    (case (solve given {} (conj kept a))
+                                      true       [(conj kept a) wrong]
+                                      false      [kept (conj wrong a)]
+                                      :undecided [kept wrong]))
+                                  [[] []]
+                                  absences))]
+        (cond (seq wrong)  {:wrong wrong}
+              together     {:wrong [], :undecided? true}
+              ; Something is, but there was no time to tell what.
+              :else        {:wrong absences})))))

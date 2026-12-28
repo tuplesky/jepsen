@@ -39,7 +39,9 @@
   A watch from below a completed compaction may still be served, since a
   voter answers from what it has applied; it then has to be complete like
   any other. The result is :unknown when a voter gave no conclusive final
-  watch of some group, and when nothing was watched or compacted."
+  watch of some group, when nothing was watched or compacted, and when the
+  search for what explains the lists took too long: :undecided counts those
+  that lack something."
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [jepsen [checker :as checker]
@@ -395,12 +397,13 @@
       by)))
 
 (defn list-errors
-  "Lists that don't hold each member once, in its newest version at their
+  "{:bad-list}, the lists that don't hold each member once, in its newest version at their
   revision, as far as the writes with a known revision say. Members may be
   absent because unplaced writes deleted them, where the history leaves room
   for that: what all the lists lack has to be explained together. See
-  jepsen.tuplesky.lost. The `groups` are the domain's, as `placed` returns
-  them, and `reached` is what the domain had reached by when."
+  jepsen.tuplesky.lost. If the search for that ended too early, the lists that
+  lack something are :undecided. The `groups` are the domain's, as `placed`
+  returns them, and `reached` is what the domain had reached by when."
   [groups reached]
   (let [taken   (into #{} (mapcat (comp keys :events)) groups)
         groups  (mapv with-changes groups)
@@ -429,13 +432,16 @@
                    :revisions (possible w)
                    :deletes   (set (for [[m v] (:in w), :when (nil? v)] [id m]))
                    :puts      (for [[m v] (:in w), :when v] [id m])})
-        absent  (seq (distinct (mapcat :absent checked)))
-        wrong   (when absent
-                  (set (lost/unexplained writes (fn [[id m] r] (gone-by (groups id) m r)) absent)))]
-    (for [{:keys [list absent bad]} checked
-          :let  [bad (concat bad (map (comp second first) (filter wrong absent)))]
-          :when (seq bad)]
-      (assoc (brief list) :members (vec (take 10 bad))))))
+        {:keys [wrong undecided?]}
+        (when-let [absent (seq (distinct (mapcat :absent checked)))]
+          (lost/unexplained writes (fn [[id m] r] (gone-by (groups id) m r)) absent))
+        wrong   (set wrong)]
+    {:bad-list  (for [{:keys [list absent bad]} checked
+                      :let  [bad (concat bad (map (comp second first) (filter wrong absent)))]
+                      :when (seq bad)]
+                  (assoc (brief list) :members (vec (take 10 bad))))
+     :undecided (when undecided?
+                  (for [{:keys [list absent]} checked, :when (seq absent)] (brief list)))}))
 
 ;; What real time says of revisions. Every answer names a revision that the
 ;; domain had reached; a list asked for later is at or above it, and a write
@@ -558,11 +564,12 @@
                                         final  (group-by :node final)]
                                   node (:nodes test)]
                               [[node k] (final-state change (final node))]))
+            listed    (list-errors (vals places) (reached ops))
             errors    (apply merge-with concat
                              {:stale      (stale ops revision)
                               :mismatched (shared-revisions (vals places))
                               :compacted  (compaction-errors ops)
-                              :bad-list   (list-errors (vals places) (reached ops))
+                              :bad-list   (:bad-list listed)
                               :unreached  (for [[at s] finals, :when (= :unreached s)] at)}
                              (for [[k ops] by-group
                                    :let [p (places k)]]
@@ -575,7 +582,8 @@
             batches   (mapcat (comp :batches :out) watches)
             unknown   (vec (sort (for [[at s] finals, :when (= :unknown s)] at)))]
         {:valid?      (cond (seq failures) false
-                            (or (seq unknown) (empty? batches) (zero? compacts)) :unknown
+                            (or (seq unknown) (seq (:undecided listed))
+                                (empty? batches) (zero? compacts)) :unknown
                             :else true)
          :writes      (count (filter #(and (ok? %) (= :group-write (:f %))) ops))
          :lists       (count (lists ops))
@@ -589,6 +597,7 @@
          :largest     (apply max 0 (for [w watches]
                                      (reduce + (map (comp count second) (:batches (:out w))))))
          :no-final-watch unknown
+         :undecided   (count (:undecided listed))
          :failures    failures}))))
 
 ;; Operations

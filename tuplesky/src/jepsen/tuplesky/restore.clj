@@ -28,7 +28,8 @@
   result is :unknown when no write is known to be in the backup, when the
   successor took no write, or when :unasked names what a voter of it never
   answered: some old group's list, its history up to the recovery point, or
-  what became of the lease.
+  what became of the lease. It is too when the search for what explains the
+  lists took too long: :undecided counts those that lack something.
 
   The writes that were acknowledged above the recovery point are lost, as a
   restore's always are, and only counted."
@@ -254,23 +255,24 @@
   (filter #(and (ok? %) (= :group-watch (:f %))) ops))
 
 (defn- cluster-errors
-  "What the operations on one cluster's groups got wrong by themselves. `all`
-  are the operations whose revisions must fit real time, which other groups'
-  may be among."
+  "What the operations on one cluster's groups got wrong by themselves, but for
+  what their lists hold: [errors placed]. `all` are the operations whose
+  revisions must fit real time, which other groups' may be among."
   [ops all]
   (let [groups (for [[_ ops] (by-group ops)] [ops (watch/placed ops)])
         places (map second groups)]
-    (apply merge-with concat
-           {:stale      (watch/stale all (into {} (map :revision places)))
-            :mismatched (watch/shared-revisions places)
-            :bad-list   (watch/list-errors places (watch/reached all))}
-           (for [[ops p] groups]
-             (merge (:errors p) (watch/watch-errors (:at p) (watches ops)))))))
+    [(apply merge-with concat
+            {:stale      (watch/stale all (into {} (map :revision places)))
+             :mismatched (watch/shared-revisions places)}
+            (for [[ops p] groups]
+              (merge (:errors p) (watch/watch-errors (:at p) (watches ops)))))
+     places]))
 
 (defn- restored-errors
-  "What the successor's answers about the old cluster's groups got wrong,
-  given the recovery point `r`, both clusters' operations on the groups, and
-  what the old cluster had `reached` by when, the backup included."
+  "What the successor's answers about the old cluster's groups got wrong, and
+  either cluster's lists of them, given the recovery point `r`, both clusters'
+  operations on the groups, and what the old cluster had `reached` by when, the
+  backup included."
   [r reached old new]
   (let [old-of (by-group old)
         new-of (by-group new)
@@ -280,16 +282,17 @@
                            both   (concat (old-of k) capped)]]
                  {:new new, :capped capped, :both both, :placed (watch/placed both)})
         places (map :placed groups)
+        listed (watch/list-errors places reached)
         ; A list of the old cluster can be what doesn't fit the successor's.
-        {missing true, bad-list false} (group-by (comp boolean :successor)
-                                                 (watch/list-errors places reached))]
+        {missing true, bad-list false} (group-by (comp boolean :successor) (:bad-list listed))]
     (apply merge-with concat
            ; Writes that only the successor's answers place.
            {:stale      (watch/behind reached
                                       (watch/writes-asked (into {} (map :revision places))))
             :mismatched (watch/shared-revisions places)
             :bad-list   bad-list
-            :missing    missing}
+            :missing    missing
+            :undecided  (:undecided listed)}
            (for [{:keys [new capped both placed]} groups]
              (merge
                ; Whatever the two clusters say differently of one revision.
@@ -339,10 +342,12 @@
         attached (some #(and (ok? %) (= :lease-attach (:f %))) old)
         ; The backup is an answer too: its voter had reached `r`.
         reached  (cons [backed-up r {:f :backup, :end backed-up}] (watch/reached old))
+        [new-errors places] (cluster-errors ours new)
         errors
         (merge-with concat
-                    (cluster-errors old old)
-                    (cluster-errors ours new)
+                    (first (cluster-errors old old))
+                    new-errors
+                    (watch/list-errors places (watch/reached new))
                     (restored-errors r reached old theirs)
                     {:rewound (concat
                                 (for [o (watch/lists new), :when (< (:revision (:out o)) r)]
@@ -353,7 +358,8 @@
                      :lease       (filter #(= :lease-ttl (:f %)) leases)
                      :leased-keys (filter #(and (= :lease-read (:f %)) (not= leased (:out %)))
                                           leases)})]
-    {:errors    errors
+    {:errors    (dissoc errors :undecided)
+     :undecided (count (:undecided errors))
      :in-backup (count (filter #(<= (:out %) r) acked))
      :lost      (count (filter #(< r (:out %)) acked))
      :new       (count (filter #(and (ok? %) (= :group-write (:f %))) ours))
@@ -382,6 +388,7 @@
                              [kind {:count (count es), :first (vec (take 5 es))}]))]
         (merge {:valid?   (cond (seq failures) false
                                 (or (zero? (:in-backup a)) (zero? (:new a))
+                                    (pos? (:undecided a))
                                     (seq (:unasked a))) :unknown
                                 :else true)
                 :backup   (dissoc restored :restored)

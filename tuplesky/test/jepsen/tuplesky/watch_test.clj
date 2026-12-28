@@ -2,7 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen [checker :as checker]
                     [client :as jclient]]
-            [jepsen.tuplesky.watch :as watch]))
+            [jepsen.tuplesky [lost :as lost]
+                             [watch :as watch]]))
 
 (defn op
   "An operation by `process`, from `start` to `end` seconds: its invocation
@@ -172,6 +173,13 @@
     (is (= #{:stale :bad-list} (errors w1 w2 w3 (listing 4 7 [[1 12 2] [2 13 3]])
                              (write 5 6 [[3 14]])
                              (watch 60 62 1 6 [b1 b2 b3 [6 [[3 14]]]] nil {:final? true}))))))
+
+(deftest a-search-that-ends-too-early
+  (let [ops  [w1 w2 w3 (write 4 nil [[2 14] [1 nil]] :info) (write 4.5 5 [[2 15]])
+              (listing 5 5 [[2 15 5]]) (compact 6 2) final on]
+        told (fn [] ((juxt :valid? :undecided :failures) (apply check ops)))]
+    (is (= [true 0 {}] (told)))
+    (is (= [:unknown 1 {}] (binding [lost/*max-steps* 0] (told))))))
 
 (deftest the-final-watches
   (testing "that stay behind"
