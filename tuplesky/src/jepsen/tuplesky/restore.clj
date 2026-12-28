@@ -393,12 +393,16 @@
                                      :fs    #{:backup :restore :stop-successor}
                                      :color "#C8B0D8"}}}
      :nemesis-generator (tn/at (/ (:time-limit opts 60) 2) {:type :info, :f :backup})
-     ; The lease first, by one client after the other.
+     ; The lease first, by one client after the other, and a few looks at
+     ; it: the successor must know no such lease, so they are the only ones
+     ; that find it.
      :generator         (gen/phases
                           (gen/once {:type  :invoke, :f :lease-grant, :cluster :old
                                      :value [lease-key lease-ttl-secs]})
                           (gen/once {:type  :invoke, :f :lease-attach, :cluster :old
                                      :value [lease-key [3 1]]})
+                          (repeat 3 {:type  :invoke, :f :lease-ttl, :cluster :old
+                                     :value [lease-key nil]})
                           (ops 0))
      :late-generator    (ops transfer/key-offset)
      :final-generator   (for [k (range watch/groups)]
