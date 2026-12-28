@@ -27,7 +27,8 @@
   :missed       a watch gave every change of its group in that range;
   :stale        revisions fit real time: a list holds everything completed
                 before it was asked for, and a write's revision is above it;
-  :bad-list     a list holds each key's newest version at its revision;
+  :bad-list     a list holds each key's newest version at its revision,
+                unless writes of unknown outcome explain what it lacks;
   :compacted    a watch is refused as compacted only when a compaction above
                 its start had been asked for;
   :violation    a watch's messages keep to the protocol;
@@ -46,6 +47,7 @@
                     [generator :as gen]
                     [random :as rand]]
             [jepsen.tuplesky [client :as client]
+                             [lost :as lost]
                              [transfer :as transfer]]))
 
 (def groups
@@ -239,10 +241,12 @@
 (defn placed
   "What the group's history says of each revision, and where the writes
   went: {:events {revision events}, :revision {write revision}, :watched
-  ranges, :unplaced writes, :errors}. A revision that no watch covered has the events of its
+  ranges, :lasting, :unplaced writes, :errors}. A revision that no watch covered has the events of its
   write, as its answer or a list names it. :unplaced are the writes that may
   have taken effect at a revision that nothing names. :watched are the ranges
-  of revisions, as [from through], whose every change a watch gave."
+  of revisions, as [from through], whose every change a watch gave. :lasting
+  has the highest revision where a list has a member's version, by [member
+  revision]."
   [ops]
   (let [by-value (writes-by-value ops)
         batches  (for [o ops, :when (and (ok? o) (= :group-watch (:f o)))
@@ -295,6 +299,13 @@
                      :let  [{:keys [from through]} (:out o)]
                      :when (<= from through)]
                  [from through])
+     :lasting  (reduce (fn [m l]
+                         (reduce (fn [m [k _ r]]
+                                   (update m [k r] (fnil max 0) (:revision (:out l))))
+                                 m
+                                 (:items (:out l))))
+                       {}
+                       (lists ops))
      :at       (into (sorted-map) (for [[r ws] at] [r (first ws)]))
      :errors   {:mismatched (concat mismatched wrong
                                     (for [[r ws] at, :when (next ws)]
@@ -337,69 +348,72 @@
   [places reached]
   {:taken (into #{} (mapcat (comp keys :events)) places), :reached reached})
 
-(defn- deleter
-  "A function of a member, its last known change and a list without it, with
-  the list's items as {member [revision value]}: whether an unplaced write may
-  have deleted the member in between. There has to be a revision for it, one
-  that no write is known to have, no watch of the group covers, and the domain
-  hadn't reached before the write was asked for. What the write put has to be
-  replaced since, as the list would name the write otherwise. `changes` are
-  the known ones, as {member {revision value}}."
+(defn- absences
+  "A function of a list, its items as {member [revision value]} and the members
+  that it lacks, as [member revision], where its last known version was last
+  seen: the members whose absence no unplaced writes explain. If any explain
+  each one but none explain all, it is every one. A write has to have a
+  revision that no known write has, no watch of the group covers, and the
+  domain hadn't reached before the write was asked for. See
+  jepsen.tuplesky.lost. `changes` are the known ones, as
+  {member {revision value}}."
   [{:keys [unplaced watched]} changes {:keys [taken reached]} ls]
-  (let [free     (delay (into (sorted-set)
-                              (remove (fn [r] (or (taken r)
-                                                  (some (fn [[a b]] (<= a r b)) watched))))
-                              (range 1 (inc (reduce max 0 (map (comp :revision :out) ls))))))
-        before   (memoize (fn [w]
-                            (reduce max 0 (for [[t r] reached, :when (< t (:start w))] r))))
-        ; Member to the unplaced writes that delete it.
-        deletes  (reduce (fn [m [k w]] (update m k conj w))
-                         {}
-                         (for [w unplaced, [m v] (:in w), :when (nil? v)] [m w]))]
-    (fn [m r l held]
-      (let [revision (:revision (:out l))
-            asked?   (fn [w] (<= (:start w) (end-of l)))
-            ; The last revision where the list lets w have put m'.
-            put-by   (fn [w m']
-                       (cond (held m') (dec (first (held m')))
-                             ; This may be at any revision.
-                             (some #(and (not= w %) (asked? %)) (deletes m')) revision
-                             :else (dec (reduce max 0 (for [[r v] (changes m')
-                                                            :when (and (nil? v) (<= r revision))]
-                                                        r)))))]
-        (some (fn [w]
-                (let [above (max r (before w))
-                      upto  (reduce min revision (for [[m' v] (:in w), :when v] (put-by w m')))]
-                  (and (asked? w)
-                       (first (subseq @free > above <= upto)))))
-              (deletes m))))))
+  (let [free   (delay (into (sorted-set)
+                            (remove (fn [r] (or (taken r)
+                                                (some (fn [[a b]] (<= a r b)) watched))))
+                            (range 1 (inc (reduce max 0 (map (comp :revision :out) ls))))))
+        before (memoize (fn [w]
+                          (reduce max 0 (for [[t r] reached, :when (< t (:start w))] r))))]
+    (fn [l held lacks]
+      (when (seq lacks)
+        (let [revision   (:revision (:out l))
+              writes     (for [w unplaced, :when (<= (:start w) (end-of l))]
+                           {:id      w
+                            :above   (before w)
+                            ; Every change is in the list, or a later one is.
+                            :upto    (reduce min revision
+                                             (for [[m _] (:in w), :when (held m)]
+                                               (dec (first (held m)))))
+                            :deletes (set (for [[m v] (:in w), :when (nil? v)] m))
+                            :puts    (for [[m v] (:in w), :when (and v (not (held m)))] m)})
+              deleted    (fn [m]
+                           (ffirst (filter (comp nil? second)
+                                           (rsubseq (changes m (sorted-map)) <= revision))))
+              explained? (partial lost/explained? writes @free deleted)]
+          (or (seq (remove (comp explained? list) lacks))
+              (when-not (explained? lacks) lacks)))))))
 
 (defn list-errors
   "Lists that don't hold each member once, in its newest version at their
-  revision, as far as the writes with a known revision say. A member may be
-  absent because an unplaced write deleted it, where the context leaves room
-  for one. `group` is what `placed` returns."
-  [{:keys [events] :as group} context ls]
+  revision, as far as the writes with a known revision say. Members may be
+  absent because unplaced writes deleted them, where the context leaves room
+  for that. `group` is what `placed` returns."
+  [{:keys [events lasting] :as group} context ls]
   (let [; Member to its changes, by revision.
-        changes  (reduce (fn [m [r es]]
-                           (reduce (fn [m [k v]] (update m k (fnil assoc (sorted-map)) r v)) m es))
-                         {}
-                         events)
-        deleted? (deleter group changes context ls)]
+        changes     (reduce (fn [m [r es]]
+                              (reduce (fn [m [k v]] (update m k (fnil assoc (sorted-map)) r v))
+                                      m es))
+                            {}
+                            events)
+        unexplained (absences group changes context ls)]
     (for [l ls
           :let [{:keys [revision items]} (:out l)
                 held (into {} (for [[m v r] items] [m [r v]]))
+                ; Each member's last change that the list should show.
+                due  (for [[m cs] changes
+                           :let  [[r v] (first (rsubseq cs <= revision))]
+                           :when r]
+                       [m r v])
                 bad  (concat
                        (for [[m n] (frequencies (map first items)), :when (< 1 n)] m)
                        (for [[m [r _]] held, :when (< revision r)] m)
-                       (for [[m cs] changes
-                             :let  [[r v]  (first (rsubseq cs <= revision))
-                                    [r' _] (held m)]
-                             :when (and r
-                                        (if r'
-                                          (or (< r' r) (and (nil? v) (= r' r)))
-                                          (and v (not (deleted? m r l held)))))]
-                         m))]
+                       (for [[m r v] due
+                             :let  [[r' _] (held m)]
+                             :when (and r' (or (< r' r) (and (nil? v) (= r' r))))]
+                         m)
+                       (map first (unexplained l held (for [[m r v] due
+                                                            :when (and v (not (held m)))]
+                                                        [m (max r (lasting [m r] 0))]))))]
           :when (seq bad)]
       (assoc (brief l) :members (vec (take 10 bad))))))
 

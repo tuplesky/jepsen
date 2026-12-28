@@ -139,9 +139,20 @@
     (testing "a replay covers one of the revisions, or both"
       (is (= #{} (lacks lost (watch 52 0 5 6 [[5 [[1 11] [2 12] [5 10]]]]))))
       (is (= #{:missing} (lacks lost (watch 52 0 5 7 [[5 [[1 11] [2 12] [5 10]]]])))))
+    (testing "a list has the member at one of the revisions, or both"
+      (let [with-it (fn [start revision]
+                      (lists start 0 revision [[1 11 5] [2 12 5] [5 10 5]]))]
+        (is (= #{} (lacks lost (with-it 2.05 6))))
+        (is (= #{:missing} (lacks lost (with-it 2.05 7))))))
+    (testing "another voter's list has the member"
+      (is (= #{:missing} (lacks lost (lists 52 0 8 [[2 12 5] [3 13 8] [5 10 5]])))))
     (testing "its put was replaced"
       (is (= #{} (lacks (lost-delete 2 3 2))))
       (is (= #{} (lacks (lost-delete 2 6 2) (lost-delete 2.1 3 6)))))
+    (testing "its put was replaced only after the backup, or without a revision left"
+      (is (= #{:missing} (lacks (lost-delete 2 6 2) (lost-delete 3.2 3 6))))
+      (is (= #{:missing} (lacks (lists 1.5 1 6 []) (lost-delete 2 6 2)
+                                (lost-delete 2.1 3 6)))))
     (testing "its put isn't there, though nothing replaced it"
       (is (= #{:missing} (lacks (lost-delete 2 6 2))))
       (is (= #{:missing} (lacks (lost-delete 2 5 2))))))
