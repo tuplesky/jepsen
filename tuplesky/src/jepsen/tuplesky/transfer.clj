@@ -16,8 +16,8 @@
   operator would (SIGUSR1 asks a voter to campaign), and the clients run a
   short stretch of the workload on keys the run has not used. A voter that
   caught up well enough to follow may still not be fit to lead. No other
-  voter may lead a later ballot before those operations end, or nothing
-  shows who served them. The digests are compared once more after it. `digests-barrier.txt`, `transfer.txt`
+  voter may lead that ballot's number or a later one before those operations
+  end, or nothing shows who served them. The digests are compared once more after it. `digests-barrier.txt`, `transfer.txt`
   and `digests-transfer.txt` in the store keep what each saw, `key=value`
   lines as barrier.txt's, and `checker` judges them.
 
@@ -172,12 +172,38 @@
 
 ;; Who leads
 
+(defn parse-led
+  "The highest ballot in a voter's `this voter leads ballot N` lines, from
+  grep's output and an `exit=` line with its status: :none where grep read
+  the log and found no such line (1), :unread where it didn't read it."
+  [out]
+  (let [[_ text code] (when (string? out)
+                        (re-find #"(?s)^(.*?)\n?exit=(\d+)\s*$" out))
+        led (map parse-long (map second (re-seq #"(?m)^this voter leads ballot (\d+)$" (or text ""))))]
+    (cond
+      (and (= "0" code) (seq led)) (reduce max led)
+      (= "1" code)                 :none
+      :else                        :unread)))
+
+(defn led-ballot!
+  "parse-led of this node's voter's log, over all its boots."
+  [test node]
+  (parse-led (meh (c/su (c/exec :bash :-c
+                                (str "grep -oE '^this voter leads ballot [0-9]+' "
+                                     (db/logfile (db/voter test node)) "; echo \"exit=$?\""))))))
+
+(defn all-led
+  "`answers` (node to parse-led's) without the voters that led none; nil
+  when any log was not read, since that voter may be the one that led last."
+  [answers]
+  (when-not (some #{:unread} (vals answers))
+    (into {} (filter (comp number? val)) answers)))
+
 (defn led-ballots
-  "The highest ballot each of `nodes` says it led; no entry for one that
-  led none."
+  "The highest ballot each of `nodes` says it led; no entry for one that led
+  none, and nil when a node's log could not be read."
   [test nodes]
-  (into {} (filter (comp number? val))
-        (c/on-nodes test nodes (fn [test node] (db/led-ballot (db/voter test node))))))
+  (all-led (c/on-nodes test nodes led-ballot!)))
 
 (defn compare!
   "Asks every standing voter for its digest until all answer at one
@@ -270,8 +296,15 @@
   [test bound-s]
   (let [nodes  (standing test)
         led    (led-ballots test nodes)
+        ; Without every log, neither who leads nor above what ballot the
+        ; lead must move is known. The op ends without a result, which
+        ; judge fails.
+        _      (when (nil? led)
+                 (throw (ex-info "a voter's log could not be read for the ballots it led" {:nodes nodes})))
         before (when (seq led) (reduce max (vals led)))
-        from   (when before (key (apply max-key val led)))
+        ; One number led by two voters is ordered by their ids.
+        from   (when before
+                 (key (last (sort-by (fn [[node ballot]] [ballot (db/voter test node)]) led))))
         {:keys [node why]} (last-recovered (c/on-nodes test nodes recovery) from)
         base   {:target node :why why :from from :before before}
         done   (if-not node
@@ -365,12 +398,14 @@
 (defn taken-by
   "Of `led` (node to the highest ballot it led, read when the operations
   after the transfer had ended), the voter other than the transfer's target
-  that led the highest ballot above the target's, as {:node n :ballot b};
-  nil when there is none. Then no other voter can have ordered anything
+  that led the highest ballot at or above the target's, as {:node n :ballot
+  b}; nil when there is none. Then no other voter can have ordered anything
   since the target took the lead, so what was served after it was served
-  under the target."
+  under the target. The same number counts: ballots of one number are
+  ordered by their voters' ids, so another voter's may be the later one, and
+  nobody had led that number when the target was asked."
   [{:keys [target after]} led]
-  (when-let [later (seq (filter (fn [[node ballot]] (and (not= node target) (< after ballot))) led))]
+  (when-let [later (seq (filter (fn [[node ballot]] (and (not= node target) (<= after ballot))) led))]
     (let [[node ballot] (apply max-key val later)]
       {:node node :ballot ballot})))
 
@@ -424,14 +459,16 @@
 
 (defn recovered-leader-checker
   "judge, with the operations' counts, and who took the lead on from the
-  target, appended to transfer.txt."
+  target (`-` nobody, `?` not read), appended to transfer.txt."
   []
   (reify checker/Checker
     (check [_ test history _]
-      (let [{:keys [transfer taken-by after] :as judged} (judge history)]
+      (let [{:keys [transfer taken-by after digests] :as judged} (judge history)]
         (when transfer
           (spit (store/path! test "transfer.txt")
                 (str "ok=" (:ok after 0) " fail=" (:fail after 0) " info=" (:info after 0)
-                     " taken_by=" (:node taken-by "-") " taken_ballot=" (:ballot taken-by "-") "\n")
+                     " taken_by=" (cond taken-by              (:node taken-by)
+                                         (some :led digests)   "-"
+                                         :else                 "?") " taken_ballot=" (:ballot taken-by "-") "\n")
                 :append true))
         judged))))

@@ -266,8 +266,9 @@ can't show (`jepsen.tuplesky.barrier`, `jepsen.tuplesky.transfer`):
 
 The `:recovered-leader` checker fails the run when two states show at one
 position, the voters don't reach one position, leadership doesn't move, no
-operation is served after it, another voter leads a later ballot before
-those operations end (they may then all be its own), or one of these checks was started and gave no
+operation is served after it, another voter leads that ballot's number or a
+later one before those operations end (they may then all be its own), or one
+of these checks was started and gave no
 result. A build without the digest request is not judged on its digests.
 
 Before the first digest each voter's `coordd.log` gets the line

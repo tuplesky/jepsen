@@ -144,6 +144,19 @@
     (is (= [:leadership-not-moved] (with 5 (nem :transfer {:result :not-moved}))))
     (is (= [:nothing-served-after-the-transfer] (with 7 (cl :fail))))))
 
+(deftest parse-led-tells-a-log-without-ballots-from-one-not-read
+  (is (= 11 (t/parse-led "this voter leads ballot 9\nthis voter leads ballot 11\nthis voter leads ballot 2\nexit=0")))
+  (is (= :none (t/parse-led "exit=1")))
+  (is (= :unread (t/parse-led "grep: /opt/tuplesky/n2/coordd.log: Permission denied\nexit=2")))
+  (is (= :unread (t/parse-led "")))
+  ; What `meh` gives for a node that threw.
+  (is (= :unread (t/parse-led (Exception. "no session")))))
+
+(deftest all-led-says-nothing-without-every-log
+  (is (= {"n1" 2 "n3" 3} (t/all-led {"n1" 2 "n2" :none "n3" 3})))
+  (is (= {} (t/all-led {"n1" :none})))
+  (is (nil? (t/all-led {"n1" 2 "n2" :unread "n3" 3}))))
+
 (deftest judge-fails-a-lead-that-went-on-to-another-voter
   (let [end    (fn [led] (assoc passing 11 (nem :digests {:at :transfer :result :agree :led led})))
         judged (fn [led] (select-keys (t/judge (end led)) [:valid? :errors :taken-by]))]
@@ -156,6 +169,12 @@
       (is (= {:node "n2" :ballot 4} (:taken-by (judged {"n2" 4 "n3" 5})))))
     (testing "n3 campaigning again itself, with nobody between, is still n3"
       (is (= {:valid? true :errors [] :taken-by nil} (judged {"n1" 2 "n3" 4}))))
+    (testing "n5 wins ballot 3 too, which its larger id orders after n3's"
+      (is (= {:valid? false :errors [:lead-not-kept] :taken-by {:node "n5" :ballot 3}}
+             (judged {"n1" 2 "n3" 3 "n5" 3}))))
+    (testing "the log of the voter that took it could not be read"
+      (is (= {:valid? false :errors [:check-did-not-run] :taken-by nil}
+             (judged (t/all-led {"n1" 2 "n2" :unread "n3" 3})))))
     (testing "nobody read who led at the end"
       (is (= [:check-did-not-run] (:errors (judged nil)))))))
 
