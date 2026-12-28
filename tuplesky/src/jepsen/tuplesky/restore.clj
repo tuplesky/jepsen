@@ -261,30 +261,40 @@
   (group-by :key (filter #(#{:group-write :group-list :group-watch} (:f %)) ops)))
 
 (defn- cluster-errors
-  "group-errors of every group, and what is wrong over all of them."
-  [ops]
+  "group-errors of every group in `ops`, and what is wrong over all of them.
+  `all` are the operations whose revisions must fit real time, which other
+  groups' may be among."
+  [ops all]
   (let [groups (for [[_ ops] (by-group ops)] (group-errors ops))]
     (apply merge-with concat
-           {:stale      (watch/stale ops (into {} (map (comp :revision second) groups)))
+           {:stale      (watch/stale all (into {} (map (comp :revision second) groups)))
             :mismatched (watch/shared-revisions (map second groups))}
            (map first groups))))
 
 (defn- restored-errors
   "What the successor's answers about one group of the old cluster got wrong,
-  given the recovery point `r` and both clusters' operations on the group."
-  [r old new]
+  given the recovery point `r`, both clusters' operations on the group, and
+  `since`, when the old cluster was first known to have reached `r`. Also
+  what the two clusters together say of the group's revisions: [errors
+  placed]."
+  [r since old new]
   (let [capped     (map (partial cap r) new)
         [errors p] (group-errors (concat old capped))
-        p          (update p :events #(into {} (filter (fn [[r' _]] (<= r' r))) %))]
-    (merge
-      ; Whatever the two clusters say differently of one revision.
-      (select-keys errors [:unwritten :twice :mismatched :disordered :deletions :violation])
-      {:missing (concat (watch/list-errors p (watch/lists capped))
-                        (:missed (watch/watch-errors
-                                   (:events p)
-                                   (filter #(and (ok? %) (= :group-watch (:f %))) capped))))
-       :kept    (for [o new, :when (and (ok? o) (some #(< r %) (revisions o)))]
-                  (update o :out dissoc :items :batches))})))
+        at-point   (-> p
+                       (update :events #(into {} (filter (fn [[r' _]] (<= r' r))) %))
+                       ; What was asked for later is above it, so it deleted
+                       ; nothing that the backup lacks.
+                       (update :unplaced (partial remove #(< since (:start %)))))]
+    [(merge
+       ; Whatever the two clusters say differently of one revision.
+       (select-keys errors [:unwritten :twice :mismatched :disordered :deletions :violation])
+       {:missing (concat (watch/list-errors at-point (watch/lists capped))
+                         (:missed (watch/watch-errors
+                                    (:events at-point)
+                                    (filter #(and (ok? %) (= :group-watch (:f %))) capped))))
+        :kept    (for [o new, :when (and (ok? o) (some #(< r %) (revisions o)))]
+                   (update o :out dissoc :items :batches))})
+     p]))
 
 (defn- unasked
   "What a voter of the successor never answered, as [node question] or, for a
@@ -310,9 +320,10 @@
            q))))
 
 (defn analyze
-  "Checks a history whose restore came back with recovery point `r`: {:errors,
-  and what the checker reports}."
-  [history r nodes]
+  "Checks a history whose restore came back with recovery point `r`, from the
+  backup that was done at time `backed-up`: {:errors, and what the checker
+  reports}."
+  [history r backed-up nodes]
   (let [cluster  (group-by #(= :successor (:cluster %)) history)
         old      (watch/operations (cluster false))
         new      (watch/operations (cluster true))
@@ -323,10 +334,21 @@
         ; The first write comes after the lease has its keys, so a backup
         ; with any write has them too.
         attached (some #(and (ok? %) (= :lease-attach (:f %))) old)
+        ; The backup is an answer too: its voter had reached `r`.
+        reached  (cons [backed-up r {:f :backup, :end backed-up}] (watch/reached old))
+        since    (reduce min (for [[t r'] reached, :when (<= r r')] t))
+        restored (for [[k new] (by-group theirs)]
+                   (restored-errors r since (old-of k) new))
+        places   (map second restored)
         errors
         (apply merge-with concat
-               (cluster-errors old)
-               (cluster-errors ours)
+               (cluster-errors old old)
+               (cluster-errors ours new)
+               ; Writes that only the successor's answers place.
+               {:stale      (watch/behind reached
+                                          (watch/writes-asked
+                                            (into {} (map :revision places))))
+                :mismatched (watch/shared-revisions places)}
                {:rewound (concat
                            (for [o (watch/lists new), :when (< (:revision (:out o)) r)]
                              (update o :out dissoc :items))
@@ -336,8 +358,7 @@
                 :lease       (filter #(= :lease-ttl (:f %)) leases)
                 :leased-keys (filter #(and (= :lease-read (:f %)) (not= leased (:out %)))
                                      leases)}
-               (for [[k new] (by-group theirs)]
-                 (restored-errors r (old-of k) new)))]
+               (map first restored))]
     {:errors    errors
      :in-backup (count (filter #(<= (:out %) r) acked))
      :lost      (count (filter #(< r (:out %)) acked))
@@ -353,15 +374,15 @@
       (let [done     (fn [f] (->> history
                                   (filter #(and (= :nemesis (:process %)) (= f (:f %))
                                                 (map? (:value %))))
-                                  (map :value)
                                   last))
-            restored (done :restore)
-            panicked (:panicked (done :stop-successor))
+            restored (:value (done :restore))
+            panicked (:panicked (:value (done :stop-successor)))
             {:keys [errors] :as a} (when restored
                                      (analyze (filter (comp integer? :process) history)
-                                              (:revision restored) (:nodes test)))
+                                              (:revision restored) (:time (done :backup))
+                                              (:nodes test)))
             failures (into (sorted-map)
-                           (for [[kind es] (cond-> (or errors {:not-restored [(done :backup)]})
+                           (for [[kind es] (cond-> (or errors {:not-restored [(:value (done :backup))]})
                                              (seq panicked) (assoc :panicked panicked))
                                  :when (seq es)]
                              [kind {:count (count es), :first (vec (take 5 es))}]))]

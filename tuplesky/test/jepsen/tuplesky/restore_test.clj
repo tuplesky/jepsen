@@ -43,6 +43,7 @@
 (def written (concat attached
                      (write 1 0 [[1 11] [2 12]] 5)
                      (write 2 0 [[1 nil] [3 13]] 6)
+                     (nemesis 2.9 :backup {:revision 6, :position 9})
                      (write 3 0 [[2 14]] 7)))
 (def restored (nemesis 50 :restore {:revision 6, :position 9, :restored true}))
 (def listed   (lists 51 0 6 [[2 12 5] [3 13 6]]))
@@ -103,10 +104,41 @@
     (is (= #{:missing} (errors written restored renewed listed
                                (watch 52 0 5 6 [[5 [[1 11] [2 12]]]]))))))
 
+(defn lost-delete
+  "A write whose answer was lost, which may have deleted member 2."
+  [start]
+  (op 2 start (+ start 0.1) :group-write [0 [[1 15] [2 nil]]] :info nil))
+
+(deftest a-delete-that-may-have-been-in-the-backup
+  (let [lacks (fn [& ops] (apply errors restored renewed (lists 51 0 6 [[3 13 6]]) ops))]
+    (testing "one that ran beside it"
+      (is (= #{} (lacks written (lost-delete 2.05)))))
+    (testing "one asked for after the old cluster was past the recovery point"
+      (is (= #{:missing} (lacks written (lost-delete 4)))))
+    (testing "one asked for after a write's answer at the recovery point"
+      (is (= #{:missing} (lacks written (lost-delete 2.5)))))
+    (testing "one asked for after the backup, which alone shows the revision"
+      (let [unseen (concat attached
+                           (write 1 0 [[1 11] [2 12]] 5)
+                           (op 0 2 40 :group-write [0 [[1 nil] [3 13]]] :info nil)
+                           (nemesis 2.9 :backup {:revision 6, :position 9}))]
+        (is (= #{} (lacks unseen (lost-delete 2.8))))
+        (is (= #{:missing} (lacks unseen (lost-delete 3))))))))
+
+(deftest writes-that-only-the-successor-places
+  (let [other (fn [start] (op 2 start (+ start 0.1) :group-write [1 [[1 21]]] :info nil))
+        with  (fn [& ops] (apply errors written restored renewed listed ops))]
+    (is (= #{} (with (other 0.7) (lists 52 1 6 [[1 21 4]]))))
+    (testing "below what the old cluster had reached before"
+      (is (= #{:stale} (with (other 4) (lists 52 1 6 [[1 21 4]])))))
+    (testing "where the old cluster put another group's"
+      (is (= #{:mismatched} (with (other 0.7) (lists 52 1 6 [[1 21 5]])))))))
+
 (deftest a-successor-that-has-too-much
   (is (contains? (errors written restored renewed (lists 51 0 7 [[2 14 7] [3 13 6]])) :kept))
-  (is (= #{:kept} (errors written restored renewed listed
-                          (watch 52 0 6 7 [[6 [[1 nil] [3 13]]] [7 [[2 14]]]]))))
+  ; :stale too, as its first write went to a revision that it had shown.
+  (is (= #{:kept :stale} (errors written restored renewed listed
+                                 (watch 52 0 6 7 [[6 [[1 nil] [3 13]]] [7 [[2 14]]]]))))
   (testing "a value that nobody wrote"
     (is (= #{:unwritten} (errors written restored renewed
                                  (lists 51 0 6 [[2 12 5] [3 13 6] [4 99 6]]))))))
@@ -118,7 +150,10 @@
   (testing "a write of its own that a later list lacks"
     (is (contains? (errors written restored listed renewed
                            (lists 62 restore/new-offset 6 []))
-                   :stale))))
+                   :stale)))
+  (testing "a list of an old group, from before a write of its own"
+    (is (= #{:stale} (errors written restored listed renewed
+                             (lists 61 0 6 [[2 12 5] [3 13 6]]))))))
 
 (deftest a-lease-of-the-old-cluster
   (is (= #{} (errors written restored listed renewed ended)))

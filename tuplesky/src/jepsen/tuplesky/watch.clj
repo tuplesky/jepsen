@@ -356,32 +356,51 @@
           :when (seq bad)]
       (assoc (brief l) :members (vec (take 10 bad))))))
 
+;; What real time says of revisions. Every answer names a revision that the
+;; domain had reached; a list asked for later is at or above it, and a write
+;; asked for later is above it.
+
+(defn reached
+  "The revisions that these operations' answers show the domain to have
+  reached, over every group, as [time revision operation]."
+  [ops]
+  (concat (for [l (lists ops)] [(:end l) (:revision (:out l)) l])
+          (for [o ops, :when (and (ok? o) (= :group-write (:f o)))]
+            [(:end o) (:out o) o])
+          (for [o ops, :when (and (ok? o) (= :group-watch (:f o)))]
+            [(:end o) (:through (:out o)) o])))
+
+(defn writes-asked
+  "For each write, by the revision where it is known to have gone, the highest
+  one that the domain can have reached before it was asked for, as [time
+  revision operation]."
+  [revision]
+  (for [[w r] revision] [(:start w) (dec r) w]))
+
+(defn behind
+  "The operations in `asked` with a revision below one that `reached` has from
+  before they were asked for."
+  [reached asked]
+  (loop [asked (sort-by first asked), reached (sort-by first reached), top nil, out []]
+    (if-let [[start r o] (first asked)]
+      (let [[end r' :as a] (first reached)]
+        (if (and a (< end start))
+          (recur asked (rest reached) (if (or (nil? top) (< (second top) r')) a top) out)
+          (recur (rest asked) reached top
+                 (if (and top (< r (second top)))
+                   (conj out {:reached (second top), :by (brief (last top)), :op (brief o)})
+                   out))))
+      out)))
+
 (defn stale
-  "Operations whose revision doesn't fit real time. Every answer names a
-  revision the domain had reached; a list asked for later is at or above
-  it, and a write asked for later is above it. `revision` is where each
+  "Operations whose revision doesn't fit real time. `revision` is where each
   write is known to have gone, over every group: revisions are the
   domain's."
   [ops revision]
-  (let [ls      (lists ops)
-        reached (concat (for [l ls] [(:end l) (:revision (:out l)) l])
-                        (for [o ops, :when (and (ok? o) (= :group-write (:f o)))]
-                          [(:end o) (:out o) o])
-                        (for [o ops, :when (and (ok? o) (= :group-watch (:f o)))]
-                          [(:end o) (:through (:out o)) o]))
-        ; A list made by a watch started no earlier than the watch did.
-        asked   (concat (for [l ls] [(:start l) (:revision (:out l)) l])
-                        (for [[w r] revision] [(:start w) (dec r) w]))]
-    (loop [asked (sort-by first asked), reached (sort-by first reached), top nil, out []]
-      (if-let [[start r o] (first asked)]
-        (let [[end r' :as a] (first reached)]
-          (if (and a (< end start))
-            (recur asked (rest reached) (if (or (nil? top) (< (second top) r')) a top) out)
-            (recur (rest asked) reached top
-                   (if (and top (< r (second top)))
-                     (conj out {:reached (second top), :by (brief (last top)), :op (brief o)})
-                     out))))
-        out))))
+  (behind (reached ops)
+          ; A list made by a watch started no earlier than the watch did.
+          (concat (for [l (lists ops)] [(:start l) (:revision (:out l)) l])
+                  (writes-asked revision))))
 
 (defn shared-revisions
   "Writes to different groups at one revision, given what is known of each
