@@ -99,6 +99,11 @@
     (testing "of one that was deleted before and has one"
       (is (= #{:deletions} (errors w1 w2 w3 (write 4 4 [[3 14] [0 nil]])
                                    (final [4 [[3 14] [0 nil]]])))))
+    (testing "of one that never was there and has one"
+      (let [b3 [3 [[2 13] [0 nil] [5 nil]]]]
+        (is (= #{:deletions} (errors w1 w2 w3 (watch 60 62 1 3 [b1 b2 b3] nil {:final? true}))))
+        ; An unseen write may have put it there.
+        (is (= #{} (errors w1 w2 w3 (watch 60 62 2 3 [b2 b3] nil {:final? true}))))))
     (testing "of one that an unseen write may have deleted"
       (let [unseen (write 2.5 nil [[6 15] [1 nil]] :info)
             seen   (fn [through] [(watch 5 6 1 through [b1 b2])
@@ -106,6 +111,16 @@
             gone   (write 4 5 [[3 14] [1 nil]])]
         (is (= #{} (apply errors w1 w2 unseen gone (seen 3))))
         (is (= #{:deletions} (apply errors w1 w2 unseen gone (seen 4))))))))
+
+(deftest writes-to-two-groups
+  (let [other (fn [revision]
+                [(op 4 1 1.1 :group-write [2 [[0 20]]] :ok [2 revision])
+                 (op 1 60 62 :group-watch [2 {:ms 1000}] :ok
+                     [2 {:from 1, :through 9, :batches [[revision [[0 20]]]], :closed nil}]
+                     {:final? true})])]
+    (is (= #{} (apply errors w1 (watch 60 62 1 9 [b1] nil {:final? true}) (other 2))))
+    (is (= #{:mismatched}
+           (apply errors w1 (watch 60 62 1 9 [b1] nil {:final? true}) (other 1))))))
 
 (deftest a-write-of-unknown-outcome
   (let [w4 (write 4 nil [[0 14]] :info)]
@@ -157,7 +172,16 @@
                        (watch 63 64 3 3 [b3] nil {:final? true})))))
   (testing "that broke, or never were"
     (is (= [["n1" 1]] (:no-final-watch (check w1 (compact 2 1) (watch 60 62 1 0 [] "lost" {:final? true})))))
-    (is (= :unknown (:valid? (check w1 (compact 2 1) (watch 3 4 1 1 [b1])))))))
+    (is (= :unknown (:valid? (check w1 (compact 2 1) (watch 3 4 1 1 [b1]))))))
+  (testing "that start at the last change"
+    (let [ends (fn [closed through batches]
+                 (:valid? (check w1 (compact 2 1) (watch 3 4 1 1 [b1])
+                                 (watch 60 62 2 through batches closed {:final? true}))))]
+      (is (true? (ends nil 1 [])))
+      (is (true? (ends "lost" 2 [])))
+      ; Nothing shows that this voter still has what the earlier watch gave.
+      (is (= :unknown (ends "lost" 1 [])))
+      (is (= :unknown (ends "sourcelost" 1 []))))))
 
 (defrecord Answers [asked answers]
   jclient/Client

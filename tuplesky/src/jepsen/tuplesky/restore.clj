@@ -255,11 +255,12 @@
   (group-by :key (filter #(#{:group-write :group-list :group-watch} (:f %)) ops)))
 
 (defn- cluster-errors
-  "group-errors of every group, and :stale over all of them."
+  "group-errors of every group, and what is wrong over all of them."
   [ops]
   (let [groups (for [[_ ops] (by-group ops)] (group-errors ops))]
     (apply merge-with concat
-           {:stale (watch/stale ops (into {} (map (comp :revision second) groups)))}
+           {:stale      (watch/stale ops (into {} (map (comp :revision second) groups)))
+            :mismatched (watch/shared-revisions (map second groups))}
            (map first groups))))
 
 (defn- restored-errors

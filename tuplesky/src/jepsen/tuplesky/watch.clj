@@ -213,9 +213,10 @@
 
 (defn deletion-errors
   "Batches whose deletions don't fit what was there. Whether a member was
-  there is known when its last change is, and watches cover every revision
-  since: an unseen write may have changed it otherwise. `events` are the
-  group's known changes, by revision, and `at` its writes."
+  there is known when watches cover every revision since its last known
+  change, or since the group had none: an unseen write may have changed it
+  otherwise. `events` are the group's known changes, by revision, and `at`
+  its writes."
   [events at watches]
   (let [ranges  (for [{{:keys [from through]} :out} watches, :when (<= from through)]
                   [from through])
@@ -226,9 +227,9 @@
               bad (when (watched r)
                     (for [[m v] (:in (at r))
                           :when (nil? v)
-                          :let  [[r' v'] (was m)
+                          :let  [[r' v'] (was m [0 nil])
                                  event?  (boolean (some #{[m nil]} es))]
-                          :when (and r' (not= event? (some? v'))
+                          :when (and (not= event? (some? v'))
                                      (covered? ranges (inc r') (dec r)))]
                       {:revision r, :member m, :before [r' v'], :event event?}))]
           (recur (rest rs) (reduce (fn [was [m v]] (assoc was m [r v])) was es) (into out bad)))
@@ -380,6 +381,18 @@
                      out))))
         out))))
 
+(defn shared-revisions
+  "Writes to different groups at one revision, given what is known of each
+  group: revisions are the domain's, and every write is a transaction of its
+  own that changes something."
+  [placed]
+  (for [[r ws] (->> (for [p placed, [w r] (:revision p)] [r w])
+                    (group-by first)
+                    (sort-by key))
+        :let  [ws (map second ws)]
+        :when (next (distinct (map :key ws)))]
+    {:revision r, :writes (vec ws)}))
+
 (defn compaction-errors
   "Watches refused as compacted with no compaction above their start asked
   for. One that never completed may have been for any revision."
@@ -408,15 +421,20 @@
 (defn final-state
   "How a voter's final watches of a group ended up: :reached its last change,
   :unreached when none did although one was open for its whole time, or was
-  ended by the voter without getting anywhere, or :unknown."
+  ended by the voter without getting anywhere, or :unknown. One that ended
+  where it began says nothing of having reached that: its start is where an
+  earlier watch ended."
   [last-change watches]
-  (let [outs (map :out (filter ok? watches))]
-    (cond (some #(<= last-change (:through %)) outs) :reached
-          (some (fn [{:keys [from through closed]}]
-                  (or (nil? closed)
-                      (and (< through from) (not (#{"lost" "compacted"} closed)))))
-                outs)                               :unreached
-          :else                                     :unknown)))
+  (let [outs     (map :out (filter ok? watches))
+        nowhere? (fn [{:keys [from through closed]}] (and closed (< through from)))
+        there?   (fn [{:keys [through]}] (<= last-change through))]
+    (cond (some #(and (there? %) (not (nowhere? %))) outs) :reached
+          (some (fn [{:keys [closed] :as out}]
+                  (and (not (there? out))
+                       (or (nil? closed)
+                           (and (nowhere? out) (not (#{"lost" "compacted"} closed))))))
+                outs)                                      :unreached
+          :else                                            :unknown)))
 
 (defn watch-checker
   "Checks every group's watches in the history: see this namespace's
@@ -440,6 +458,7 @@
                               [[node k] (final-state change (final node))]))
             errors    (apply merge-with concat
                              {:stale      (stale ops revision)
+                              :mismatched (shared-revisions (vals places))
                               :compacted  (compaction-errors ops)
                               :unreached  (for [[at s] finals, :when (= :unreached s)] at)}
                              (for [[k ops] by-group
