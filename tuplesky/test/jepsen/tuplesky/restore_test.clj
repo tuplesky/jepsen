@@ -71,6 +71,10 @@
   (testing "a deletion"
     (is (= #{:missing} (errors written restored renewed
                                (lists 51 0 6 [[1 11 5] [2 12 5] [3 13 6]])))))
+  (testing "a deletion's event"
+    (is (contains? (errors written restored renewed listed
+                           (watch 52 0 5 6 [[5 [[1 11] [2 12]]] [6 [[3 13]]]]))
+                   :deletions)))
   (testing "a revision of its history"
     (is (= #{:missing} (errors written restored renewed listed
                                (watch 52 0 5 6 [[5 [[1 11] [2 12]]]]))))))

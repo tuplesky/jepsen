@@ -271,7 +271,7 @@
         p          (update p :events #(into {} (filter (fn [[r' _]] (<= r' r))) %))]
     (merge
       ; Whatever the two clusters say differently of one revision.
-      (select-keys errors [:unwritten :twice :mismatched :disordered :violation])
+      (select-keys errors [:unwritten :twice :mismatched :disordered :deletions :violation])
       {:missing (concat (watch/list-errors p (watch/lists capped))
                         (:missed (watch/watch-errors
                                    (:events p)
