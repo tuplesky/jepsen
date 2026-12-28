@@ -11,8 +11,9 @@
   (let [ns   #(long (* 1e9 %))
         base {:process process, :f f, :cluster (if (< start 50) :old :successor)}]
     [(assoc base :type :invoke, :time (ns start), :value in)
-     (assoc base :type type, :time (ns end), :value (if (= :ok type) out in)
-                 :node "n1")]))
+     (cond-> (assoc base :type type, :time (ns end), :node "n1"
+                         :value (if (= :ok type) out in))
+       (= :fail type) (assoc :error out))]))
 
 (defn write [start group changes revision]
   (op 0 start (+ start 0.1) :group-write [group changes] :ok [group revision]))
@@ -28,12 +29,25 @@
 (defn nemesis [at f value]
   [{:process :nemesis, :type :info, :f f, :time (long (* 1e9 at)), :value value}])
 
+(defn lease-ttl [start type out]
+  (op 0 start (+ start 0.1) :lease-ttl [restore/lease-key nil] type out))
+
+(defn lease-read [start values]
+  (op 0 start (+ start 0.1) :lease-read [restore/lease-key 3] :ok
+      [restore/lease-key values]))
+
+(def attached (op 0 0.5 0.6 :lease-attach [restore/lease-key [3 1]] :ok
+                  [restore/lease-key [3 1]]))
+
 ; Written at revisions 5, 6 and 7, and backed up at 6.
-(def written (concat (write 1 0 [[1 11] [2 12]] 5)
+(def written (concat attached
+                     (write 1 0 [[1 11] [2 12]] 5)
                      (write 2 0 [[1 nil] [3 13]] 6)
                      (write 3 0 [[2 14]] 7)))
 (def restored (nemesis 50 :restore {:revision 6, :position 9, :restored true}))
 (def listed   (lists 51 0 6 [[2 12 5] [3 13 6]]))
+(def replayed (watch 51.5 0 5 6 [[5 [[1 11] [2 12]]] [6 [[1 nil] [3 13]]]]))
+(def ended    (concat (lease-ttl 53 :fail "lease-not-found") (lease-read 54 [1 1 1])))
 (def renewed  (write 60 restore/new-offset [[1 20]] 7))
 (def stopped  (nemesis 90 :stop-successor {:panicked []}))
 
@@ -44,8 +58,7 @@
 (defn errors [& ops] (set (keys (:failures (apply check ops)))))
 
 (deftest a-restore
-  (let [r (check written restored listed renewed stopped
-                 (watch 52 0 5 6 [[5 [[1 11] [2 12]]] [6 [[1 nil] [3 13]]]])
+  (let [r (check written restored listed replayed ended renewed stopped
                  ; Its own group moves the successor on, not the old one.
                  (lists 61 0 7 [[2 12 5] [3 13 6]]))]
     (is (= true (:valid? r)))
@@ -53,11 +66,22 @@
     (is (= {:revision 6, :position 9} (:backup r)))))
 
 (deftest too-little-to-tell
-  (is (= :unknown (:valid? (check written restored listed stopped))))
-  (is (= :unknown (:valid? (check restored (lists 51 0 6 []) renewed stopped))))
-  (let [r (check written restored renewed stopped)]
-    (is (= :unknown (:valid? r)))
-    (is (= [["n1" 0]] (:unlisted r)))))
+  (is (= :unknown (:valid? (check written restored listed replayed ended stopped))))
+  (is (= :unknown (:valid? (check attached restored ended renewed stopped))))
+  (doseq [[unasked ops]
+          {[["n1" :list 0]]    [written replayed ended]
+           [["n1" :watch 0]]   [written listed ended]
+           [["n1" :lease-ttl]] [written listed replayed (lease-read 54 [1 1 1])
+                                (lease-ttl 53 :fail "deadline")]
+           [["n1" :lease-read]] [written listed replayed
+                                 (lease-ttl 53 :fail "lease-not-found")]
+           [[:lease-attach]]   [(drop 2 written) listed replayed ended]}
+          :let [r (apply check restored renewed stopped ops)]]
+    (is (= [:unknown unasked] ((juxt :valid? :unasked) r))))
+  (testing "a watch that stopped short of the recovery point"
+    (is (= [["n1" :watch 0]]
+           (:unasked (check written restored listed ended renewed stopped
+                            (watch 52 0 5 5 [[5 [[1 11] [2 12]]]])))))))
 
 (deftest failed-restores
   (is (= #{:not-restored} (errors written (nemesis 50 :restore nil))))
@@ -97,13 +121,12 @@
                    :stale))))
 
 (deftest a-lease-of-the-old-cluster
-  (is (= #{} (errors written restored listed renewed
-                     (op 0 53 53.1 :lease-ttl [restore/lease-key nil] :fail nil)
-                     (op 0 54 54.1 :lease-read [restore/lease-key 3] :ok [restore/lease-key [1 1 1]]))))
+  (is (= #{} (errors written restored listed renewed ended)))
   (is (= #{:lease} (errors written restored listed renewed
-                           (op 0 53 53.1 :lease-ttl [restore/lease-key nil] :ok [restore/lease-key {:renewals 0, :keys 3}]))))
-  (is (= #{:leased-keys} (errors written restored listed renewed
-                                 (op 0 54 54.1 :lease-read [restore/lease-key 3] :ok [restore/lease-key [1 nil 1]])))))
+                           (lease-ttl 53 :ok [restore/lease-key {:renewals 0, :keys 3}]))))
+  (doseq [values [[1 nil 1] [nil nil nil]]]
+    (is (= #{:leased-keys} (errors written restored listed renewed
+                                   (lease-read 54 values))))))
 
 (deftest recovery-points
   (is (= {:position 12, :revision 9}

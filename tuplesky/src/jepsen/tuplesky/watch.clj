@@ -139,8 +139,8 @@
 ;; Histories
 
 (defn operations
-  "Each client operation as {:f :key :start :end :type :in :out :node
-  :final?}, in the order they were invoked. :in is the invocation's value,
+  "Each client operation as {:f :key :start :end :type :in :out :error
+  :node :final?}, in the order they were invoked. :in is the invocation's value,
   :out the completion's, whatever its type. One that never completed is
   :info. An :info has no :end, since it may take effect at any later time."
   [history]
@@ -152,6 +152,7 @@
         shut (fn [i op]
                (cond-> (assoc i :type (:type op), :node (:node op)
                               :out (second (part op)))
+                 (:error op) (assoc :error (:error op))
                  (not= :info (:type op)) (assoc :end (:time op))))]
     (loop [ops (filter (comp integer? :process) history), at {}, out []]
       (if-let [op (first ops)]

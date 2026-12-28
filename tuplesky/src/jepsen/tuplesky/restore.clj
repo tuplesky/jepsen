@@ -19,14 +19,16 @@
   :rewound      the successor answers with a revision below it, or gives a new
                 write one that isn't above it;
   :lease        a lease of the old cluster is still there;
-  :leased-keys  one snapshot has some keys of that lease and not the others;
+  :leased-keys  a snapshot of the keys that it held isn't what was put there;
   :panicked     a voter of the successor panicked;
   :not-restored the restore failed, or the successor didn't come up.
 
   The other errors are those of jepsen.tuplesky.watch, for the old cluster's
   history, the successor's, and what the two say of the same revisions. The
-  result is :unknown when no write is known to be in the backup, or when some
-  voter of the successor never listed some group.
+  result is :unknown when no write is known to be in the backup, when the
+  successor took no write, or when :unasked names what a voter of it never
+  answered: some old group's list, its history up to the recovery point, or
+  what became of the lease.
 
   The writes that were acknowledged above the recovery point are lost, as a
   restore's always are, and only counted."
@@ -56,6 +58,10 @@
 (def new-offset
   "Added to a group's number on the successor, for writes of its own."
   2000000000)
+
+(def leased
+  "What the lease's keys hold."
+  [1 1 1])
 
 (def lease-ttl-secs
   "Longer than any test, so only the restore ends the lease."
@@ -280,6 +286,29 @@
        :kept    (for [o new, :when (and (ok? o) (some #(< r %) (revisions o)))]
                   (update o :out dissoc :items :batches))})))
 
+(defn- unasked
+  "What a voter of the successor never answered, as [node question] or, for a
+  group, [node question group]. `groups` are the old cluster's."
+  [new r nodes groups]
+  (let [answered (into #{}
+                       (keep (fn [{:keys [f key node type error out]}]
+                               (case [f type]
+                                 [:group-list :ok]  [node :list key]
+                                 [:group-watch :ok] (when (<= r (or (:through out) 0))
+                                                      [node :watch key])
+                                 [:lease-read :ok]  [node :lease-read]
+                                 [:lease-ttl :ok]   [node :lease-ttl]
+                                 [:lease-ttl :fail] (when (= "lease-not-found" error)
+                                                      [node :lease-ttl])
+                                 nil)))
+                       new)]
+    (vec (for [node nodes
+               q    (concat [[:lease-ttl] [:lease-read]]
+                            (for [k (sort groups), f [:list :watch]] [f k]))
+               :let [q (into [node] q)]
+               :when (not (answered q))]
+           q))))
+
 (defn analyze
   "Checks a history whose restore came back with recovery point `r`: {:errors,
   and what the checker reports}."
@@ -291,8 +320,9 @@
         [ours theirs] ((juxt filter remove) #(<= new-offset (:key %)) new)
         leases   (filter #(and (#{:lease-ttl :lease-read} (:f %)) (ok? %)) new)
         acked    (filter #(and (ok? %) (= :group-write (:f %))) old)
-        listed   (set (for [o theirs, :when (and (ok? o) (= :group-list (:f o)))]
-                        [(:node o) (:key o)]))
+        ; The first write comes after the lease has its keys, so a backup
+        ; with any write has them too.
+        attached (some #(and (ok? %) (= :lease-attach (:f %))) old)
         errors
         (apply merge-with concat
                (cluster-errors old)
@@ -304,7 +334,7 @@
                                                     (<= (:out o) r))]
                              o))
                 :lease       (filter #(= :lease-ttl (:f %)) leases)
-                :leased-keys (filter #(and (= :lease-read (:f %)) (not (apply = (:out %))))
+                :leased-keys (filter #(and (= :lease-read (:f %)) (not= leased (:out %)))
                                      leases)}
                (for [[k new] (by-group theirs)]
                  (restored-errors r (old-of k) new)))]
@@ -312,8 +342,8 @@
      :in-backup (count (filter #(<= (:out %) r) acked))
      :lost      (count (filter #(< r (:out %)) acked))
      :new       (count (filter #(and (ok? %) (= :group-write (:f %))) ours))
-     :unlisted  (vec (for [node nodes, k (sort (keys old-of)), :when (not (listed [node k]))]
-                       [node k]))}))
+     :unasked   (cond->> (unasked new r nodes (keys old-of))
+                  (not attached) (into [[:lease-attach]]))}))
 
 (defn restore-checker
   "Checks the restore: see this namespace's docstring."
@@ -337,7 +367,7 @@
                              [kind {:count (count es), :first (vec (take 5 es))}]))]
         (merge {:valid?   (cond (seq failures) false
                                 (or (zero? (:in-backup a)) (zero? (:new a))
-                                    (seq (:unlisted a))) :unknown
+                                    (seq (:unasked a))) :unknown
                                 :else true)
                 :backup   (dissoc restored :restored)
                 :failures failures}
@@ -367,7 +397,7 @@
                             :value [(+ offset k) {:from (inc (rand/long (max 1 r))), :ms 1000}]}]]
                op)
              [{:f :lease-ttl, :value [lease-key nil]}
-              {:f :lease-read, :value [lease-key 3]}])]
+              {:f :lease-read, :value [lease-key (count leased)]}])]
     (on-new (assoc op :type :invoke))))
 
 (defn epilogue
@@ -394,14 +424,15 @@
                                      :fs    #{:backup :restore :stop-successor}
                                      :color "#C8B0D8"}}}
      :nemesis-generator (tn/at (/ (:time-limit opts 60) 2) {:type :info, :f :backup})
-     ; The lease first, by one client after the other, and a few looks at
-     ; it: the successor must know no such lease, so they are the only ones
-     ; that find it.
+     ; The lease first, and a few looks at it: the successor must know no
+     ; such lease, so they are the only ones that find it.
      :generator         (gen/phases
-                          (gen/once {:type  :invoke, :f :lease-grant, :cluster :old
-                                     :value [lease-key lease-ttl-secs]})
-                          (gen/once {:type  :invoke, :f :lease-attach, :cluster :old
-                                     :value [lease-key [3 1]]})
+                          (gen/until-ok
+                            (repeat 5 {:type  :invoke, :f :lease-grant, :cluster :old
+                                       :value [lease-key lease-ttl-secs]}))
+                          (gen/until-ok
+                            (repeat 5 {:type  :invoke, :f :lease-attach, :cluster :old
+                                       :value [lease-key [(count leased) (first leased)]]}))
                           (repeat 3 {:type  :invoke, :f :lease-ttl, :cluster :old
                                      :value [lease-key nil]})
                           (ops 0))
