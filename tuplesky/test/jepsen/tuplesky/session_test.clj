@@ -63,8 +63,10 @@
     (let [r (check written revoked (op 1 0 15 15.1 :session-read 1 :ok {:left 100}))]
       (is (empty? (:failures r)))
       (is (= 5.0 (:longest-after-revocation r))))
-    (is (= #{:after-revocation}
-           (errors written revoked (op 1 0 17 17.1 :session-read 1 :ok {:left 100})))))
+    (doseq [start [15.5 17]]
+      (is (= #{:after-revocation}
+             (errors written revoked
+                     (op 1 0 start 18 :session-read 1 :ok {:left 100}))))))
   (testing "a revocation that may not have happened"
     (is (= #{} (errors written (op 1 1 9 10 :session-revoke nil :info)
                        (op 1 0 11 11.1 :session-write 2 :ok {:left 100})
@@ -104,7 +106,11 @@
                            {:left 100, :error "bind: Stream(\"bind unavailable (code 2)\")"})))))
   (testing "before anyone asked to revoke it"
     (is (= #{:refused-early}
-           (errors (op 1 0 1 1.1 :session-write 1 :fail refused) revoked))))
+           (errors (op 1 0 1 1.1 :session-write 1 :fail refused) revoked)))
+    (testing "though the refused write may take effect later"
+      (is (= #{:refused-early}
+             (errors (op 1 0 1 2 :session-write 1 :info {:left 3600, :error "notadmitted"})
+                     revoked)))))
   (testing "while it was being revoked"
     (is (= #{} (errors written revoked (op 1 0 9.5 9.6 :session-write 2 :fail refused)))))
   (testing "a request to revoke that did nothing explains nothing"

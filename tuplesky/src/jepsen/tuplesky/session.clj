@@ -168,7 +168,8 @@
                                                 :when (and asked (:seen o) (good? o)
                                                            (<= (:start asked) (:seen o)))]
                                             {:end (:seen o)})))
-        allowed    {:session-write 0, :session-read (+ staleness-secs margin-secs)}
+        ; All of these times are the history's, which needs no margin.
+        allowed    {:session-write 0, :session-read staleness-secs}
         worked?    (some ok? in-session)
         errors
         {:after-revocation (filter #(and (ok? %) (before? revoked % (allowed (:f %)))) in-session)
@@ -177,12 +178,10 @@
                                  :let  [w (by-value (:value r))]
                                  :when (and w (or (before? revoked w) (expired? w)))]
                              {:read r, :write w})
+         ; When a refused write may take effect isn't known, but when its
+         ; refusal was seen is.
          :refused-early    (filter #(and (good? %)
-                                         ; One without an :end had none that
-                                         ; is known, so any later request to
-                                         ; revoke may explain it.
-                                         (not (and asked (or (nil? (:end %))
-                                                             (<= (:start asked) (:end %))))))
+                                         (not (and asked (<= (:start asked) (:seen %)))))
                                    refusals)
          :unwritten        (for [r reads
                                  :let  [v (:value r), w (by-value v)]
